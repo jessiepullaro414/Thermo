@@ -1,0 +1,6 @@
+(fp_lib_table
+	(version 7)
+	(lib (name "TI_RNX0012C_VQFN-HR") (type "KiCad") (uri "${KIPRJMOD}/footprints/TI_RNX0012C_VQFN-HR.pretty") (options "") (descr "TI VQFN-HR-12 (RNX0012C) for LMR33630-Q1, built from TI's own package drawing 4225021/C - copied from manifold-pcb, same real part reused verbatim here"))
+	(lib (name "TI_DGS0010A_VSSOP-10") (type "KiCad") (uri "${KIPRJMOD}/footprints/TI_DGS0010A_VSSOP-10.pretty") (options "") (descr "TI VSSOP-10 (DGS0010A) for ADS1118-Q1, no exposed pad, built from TI's own package drawing 4221984/A - see build_u5_footprint.py"))
+	(lib (name "TI_RGE0024N_VQFN-24") (type "KiCad") (uri "${KIPRJMOD}/footprints/TI_RGE0024N_VQFN-24.pretty") (options "") (descr "TI VQFN-24 (RGE0024N) for DRV8434A-Q1, EP 2.45x2.45mm, built from TI's own package drawing 4224736/A - see build_u6_footprint.py"))
+)
