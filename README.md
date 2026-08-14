@@ -81,6 +81,13 @@ python route_board.py       # routes it with FreeRouting, pours GND/+3V3 zones
 python run_drc.py           # real kicad-cli DRC, human-readable report
 ```
 
+Or run the whole pipeline in order with [`build.py`](build.py):
+
+```
+python build.py                 # full pipeline
+python build.py --skip-route    # skip the slow FreeRouting pass
+```
+
 `route_board.py`'s own routing pass is stochastic - it retries automatically
 several times per run and keeps the best result, but IMPORTANT: only ever
 run it against a fresh, unrouted board from `build_pcb.py`. Re-running it
