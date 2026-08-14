@@ -27,10 +27,17 @@ placed, real-footprint, and routed except for **1 net that needs a quick
 hand-finish in the KiCad GUI** - `route_board.py` tries several automatic
 passes and reports exactly which connection is left; everything else is
 DRC-clean. A real BOM and connector pinout reference (with 3D renders) is
-published - see [`Thermo_pinout.html`](Thermo_pinout.html), also live at
-the project's own Claude Artifact link.
+published at [jessiescars.com/thermo-spec.html](https://www.jessiescars.com/thermo-spec.html).
 
 ## Why this project exists
+
+I need a thermostatic actuator replacement for my 1972 Alfa Romeo GTV.
+Thermo reads real engine temperature from an off-board sending unit and
+drives a small stepper motor in its place - electronic control standing
+in for a mechanical/wax-based actuator that's original-1972 hard to find
+good replacement parts for.
+
+## How it's built
 
 Same script-driven, kiutils/kicad-cli-verified workflow as `manifold-pcb`
 and `ecu-pcb`: the generator scripts (`build_schematic.py`, `build_pcb.py`,
