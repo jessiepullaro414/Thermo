@@ -16,6 +16,13 @@ fp-info-cache
 # committing a large third-party jar.
 tools/*.jar
 
+# Fab-output artifacts - regenerated on demand via kicad-cli from
+# Thermo.kicad_pcb (see README's "Ordering it" section), not hand-authored
+# source, and they go stale the moment the board changes.
+fab_output/
+Thermo_gerbers.zip
+thermo_fab_check.png
+
 # generic
 .DS_Store
 Thumbs.db
