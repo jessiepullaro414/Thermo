@@ -58,12 +58,13 @@ def main():
     # it's reported as a count only, not spelled out item by item.
     unconnected = drc.get("unconnected_items", [])
     print(f"Unconnected items: {len(unconnected)} "
-          f"(expected on an unrouted board - every net still needs routing)\n")
+          f"(normal on an unrouted board, but any at all blocks release)\n")
 
     violations = drc.get("violations", [])
+    errors = [v for v in violations if v.get("severity") == "error"]
     if not violations:
         print("No other DRC violations.")
-        return
+        return release_gate(len(unconnected), errors)
 
     by_type = {}
     for v in violations:
@@ -80,7 +81,23 @@ def main():
                 print(f"      - {item.get('description', '')} "
                       f"@ ({pos.get('x', '?')}, {pos.get('y', '?')})")
         print()
+    return release_gate(len(unconnected), errors)
+
+
+def release_gate(n_unconnected, errors):
+    """Exit status IS the verdict (added 2026-10-04, review finding): this
+    used to ask kicad-cli for a violation exit code and then throw it away,
+    so build.py exported fab files from boards that failed DRC. A board is
+    releasable only with zero unconnected items and zero error-severity
+    violations; warnings (e.g. lib_footprint_mismatch, silkscreen) are
+    printed above but don't block."""
+    if n_unconnected or errors:
+        print(f"RELEASE GATE: FAIL - {n_unconnected} unconnected item(s), "
+              f"{len(errors)} error-severity violation(s)")
+        return 1
+    print("RELEASE GATE: PASS - fully connected, no error-severity violations")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -175,21 +175,189 @@ def local_to_board_bbox(lx0, ly0, lx1, ly1, x, y, angle):
     return min(xs), min(ys), max(xs), max(ys)
 
 
+def rotated_bbox(bbox, angle):
+    """Local bbox -> bbox after KiCad's "at x y 90" rotation, which maps
+    local (x, y) -> (y, -x) (see skyline_pack's note on how that was
+    confirmed against real DRC)."""
+    x0, y0, x1, y1 = bbox
+    return (y0, -x1, y1, -x0) if angle == 90 else bbox
+
+
+# ---------------------------------------------------------------------------
+# 2b. Clusters: an IC plus the parts that have to sit AT its pins.
+#
+# Added 2026-10-02 (pre-fab review). The skyline packer below optimizes area
+# and nothing else - it has no idea which parts connect to which - and on the
+# board as first ordered-for-quote it had put the buck's input cap 26mm from
+# U2's VIN pins, its output caps 26mm from L1, U6's charge-pump cap 48mm
+# from CPH/CPL and its VM decoupling 51mm from the VM pin. Every one of those
+# is a part whose datasheet says "as close as possible" because it closes a
+# high-di/dt loop; at those distances the buck rings or goes unstable and the
+# driver's charge pump runs on trace inductance. Same lesson this file
+# already learned for J4/U5 and U6/J5: a placement requirement has to be a
+# real input to the placer, not a hope about where the packer drops things.
+#
+# Each satellite names the anchor SIDE it belongs on (anchor-local frame,
+# unrotated, KiCad Y-down: 'T' = -Y), the coordinate ALONG that side it
+# should be centered on (the target pad's own coordinate, read from the
+# real footprint), and its rotation (0 or 90 - the only two this file's
+# transforms support). place_cluster() then puts each one as close to that
+# spot as it can without overlapping anything already in the cluster,
+# sliding along the side first and stepping out a row only if it must.
+# The whole cluster is then ONE item to the packer (never rotated, so the
+# side assignments stay true).
+# ---------------------------------------------------------------------------
+CLUSTER_GAP = 0.3   # courtyard-to-courtyard clearance inside a cluster
+# Per-cluster override: U6's 0.5mm-pitch pins need routing ROOM between its
+# satellites, not just non-overlap - at 0.3mm FreeRouting failed one-hop
+# links like TRQ_CNT -> C23 that had nowhere to squeeze a trace through.
+CLUSTER_GAP_BY_ANCHOR = {"U6": 0.8}
+CLUSTERS = {
+    # LMR33630 (RNX): VIN/PGND pairs on both sides at y=-0.475/-1.126, SW
+    # exits the top (pad 12), BOOT/SW(NC) left-bottom, VCC/FB on the bottom.
+    # Order matters - earlier entries get first pick of the space. L1 goes
+    # first: the SW node is the noisiest copper on the board and must be the
+    # shortest, so the HF caps slide out of its way, not the other way round.
+    "U2": [("L1", "T", 0.0, 0), ("C25", "L", -0.8, 90), ("C26", "R", -0.8, 90),
+           ("C11", "L", 0.425, 90),
+           ("C12", "B", -0.5, 0), ("R3", "B", 0.5, 0), ("R2", "B", 1.5, 0),
+           ("C1", "R", 1.5, 90), ("C29", "B", 2.5, 0),
+           ("C2", "T", 6.0, 90), ("C27", "T", 9.0, 90), ("C28", "T", 12.0, 90)],
+    # TLV733P: OUT is pin 5 (right, top).
+    "U4": [("C3", "R", -0.95, 90)],
+    # LM74700: VCAP pin 1 (left top) to ANODE; GATE pin 5 drives Q1.
+    "U3": [("C10", "L", -0.95, 90), ("Q1", "R", 0.0, 0)],
+    # S32K144: VDD/VDDA/VREFH/VSS/EXTAL/XTAL are pins 7-12, all left side
+    # (y = -0.75..1.75); second VDD/VSS pair is pins 40/41 on the right;
+    # RESET is pin 63 on the top edge.
+    "U1": [("Y1", "L", 1.5, 0), ("C6", "L", -0.5, 90), ("C8", "L", 0.0, 90),
+           ("C4", "L", 3.5, 90), ("C5", "L", -2.5, 90), ("L2", "L", -4.5, 90),
+           ("C7", "R", 0.0, 90), ("R1", "T", -3.25, 0),
+           # SPI_CS pull-up: a pull-up works anywhere on its net, and at U5's
+           # end it left U1 pin 34 -> R11 as the one link FreeRouting couldn't
+           # finish. Next to the driving pin (34, right side, y=3.25) instead.
+           ("R11", "R", 3.25, 90)],
+    # ADS1118: AIN0 = pin 4 (left, y=0.5), CS = pin 2 (left, y=-0.5),
+    # VDD = pin 8 (right, y=0).
+    # AIN1 = pin 5 (left, y=1.0) reads VPULL through R14/C30; D2 feeds VPULL.
+    "U5": [("C24", "L", 0.5, 90), ("R13", "L", 2.5, 90),
+           ("C30", "L", 1.0, 90), ("R14", "L", 3.5, 90),
+           ("C13", "R", 0.0, 90), ("R12", "R", 2.5, 90), ("D2", "R", -2.5, 90)],
+    # DRV8434A (RGE0024N): VM pin 1 left-top, VM pin 8 bottom, CPL/CPH/VCP
+    # pins 22/23/24 on the top edge, DVDD pin 10 and VREF pin 12 bottom,
+    # TRQ_CNT pin 15 right. Motor outputs (pins 3-6, left) are left clear.
+    # ESCAPE LANES matter as much as proximity: the first version put C20/C19
+    # across the top edge and C22 across the bottom, which walled in nSLEEP
+    # (pin 21, top, x=0.25) and nFAULT (pin 11, bottom, x=0.75) - FreeRouting
+    # failed exactly those two nets on 6 of 6 attempts. Now the top caps sit
+    # left of x=0 and right of x=1.75 (DIR/ENABLE/nSLEEP at x=1.25/0.75/0.25
+    # escape straight up between them), and the bottom caps all sit left of
+    # x=0 (DVDD/nFAULT/VREF at x=0.25/0.75/1.25 escape straight down).
+    "U6": [("C20", "T", -0.75, 90), ("C21", "T", -2.5, 90), ("C19", "T", 4.0, 0),
+           ("C17", "L", -2.5, 90), ("C18", "B", -0.75, 90),
+           # Right side = the control pins (STEP/DIR side of the chip), so it
+           # stays clear except C23, parked BELOW the pin row (y=3.0) with
+           # a short hop from TRQ_CNT; the VREF divider moved to the bottom
+           # by VREF (pin 12, x=1.25).
+           ("C23", "R", 3.0, 90), ("R4", "B", 2.0, 90), ("R5", "B", 3.6, 90),
+           # C22 (DVDD) moved off the bottom-left corner: it sat in the
+           # motor phases' path down to J5 and left AOUT2 as the one
+           # unroutable net. DVDD is also on pin 13 (right side, y=1.25,
+           # strapped M0), so it bypasses just as well from below that row.
+           ("C22", "R", 4.6, 90)],
+}
+SATELLITES = {s[0]: anchor for anchor, sats in CLUSTERS.items() for s in sats}
+cluster_members = {}   # anchor -> {sat: (dx, dy, angle)} relative to anchor origin
+cluster_bbox = {}      # anchor -> bbox of the whole cluster, anchor-origin frame
+
+
+def _boxes_hit(a, b, gap):
+    return (a[0] < b[2] + gap and b[0] < a[2] + gap and
+            a[1] < b[3] + gap and b[1] < a[3] + gap)
+
+
+def place_cluster(anchor, sats):
+    CLUSTER_GAP = CLUSTER_GAP_BY_ANCHOR.get(anchor, globals()["CLUSTER_GAP"])
+    a_box = footprint_bbox(load_footprint(parts[anchor]["footprint"]))
+    placed_boxes = [a_box]
+    members = {}
+    for ref, side, along, angle in sats:
+        x0, y0, x1, y1 = rotated_bbox(footprint_bbox(load_footprint(parts[ref]["footprint"])), angle)
+        w, h = x1 - x0, y1 - y0
+        best = None
+        # Candidate spots: rows outward from the anchor, and slides along the
+        # side in 0.25mm steps. Cost = slide distance + a row penalty, so a
+        # part only steps out a row when sliding would take it further away.
+        for row in range(4):
+            for k in range(0, 81):
+                slide = (k + 1) // 2 * 0.25 * (1 if k % 2 else -1)
+                cost = abs(slide) + row * 3.0
+                if best is not None and cost >= best[0]:
+                    continue
+                c = along + slide
+                # Row 0 hugs the anchor; each further row steps out by this
+                # part's own depth plus the gap.
+                depth = (w if side in "LR" else h) + CLUSTER_GAP
+                if side == "L":
+                    bx1 = a_box[0] - CLUSTER_GAP - row * depth
+                    box = (bx1 - w, c - h / 2, bx1, c + h / 2)
+                elif side == "R":
+                    bx0 = a_box[2] + CLUSTER_GAP + row * depth
+                    box = (bx0, c - h / 2, bx0 + w, c + h / 2)
+                elif side == "T":
+                    by1 = a_box[1] - CLUSTER_GAP - row * depth
+                    box = (c - w / 2, by1 - h, c + w / 2, by1)
+                else:
+                    by0 = a_box[3] + CLUSTER_GAP + row * depth
+                    box = (c - w / 2, by0, c + w / 2, by0 + h)
+                if any(_boxes_hit(box, pb, CLUSTER_GAP) for pb in placed_boxes):
+                    continue
+                best = (cost, box)
+        if best is None:
+            raise RuntimeError(f"cluster {anchor}: no free spot for {ref} on side {side}")
+        box = best[1]
+        placed_boxes.append(box)
+        # Footprint origin such that its rotated bbox lands on `box`.
+        members[ref] = (round(box[0] - x0, 3), round(box[1] - y0, 3), angle)
+    cluster_members[anchor] = members
+    cluster_bbox[anchor] = (min(b[0] for b in placed_boxes), min(b[1] for b in placed_boxes),
+                            max(b[2] for b in placed_boxes), max(b[3] for b in placed_boxes))
+
+
+for _anchor, _sats in CLUSTERS.items():
+    place_cluster(_anchor, _sats)
+    _b = cluster_bbox[_anchor]
+    print(f"cluster {_anchor}: {len(_sats)} satellites, {_b[2] - _b[0]:.1f} x {_b[3] - _b[1]:.1f}mm")
+
+
+def item_bbox(ref):
+    """What the packer sees: a cluster's whole extent for an anchor, the
+    part's own footprint bbox otherwise."""
+    if ref in cluster_bbox:
+        return cluster_bbox[ref]
+    return footprint_bbox(load_footprint(parts[ref]["footprint"]))
+
+
 # ---------------------------------------------------------------------------
 # 3. Board scaffold
 # ---------------------------------------------------------------------------
 board = Board.create_new()
 
-# 4-layer stackup: F.Cu(0)/B.Cu(31) come from create_new(); insert two inner
-# copper layers at the ordinals KiCad expects them at (1, 2 - immediately
-# after F.Cu). Sensible for this board regardless of the "make it smaller"
-# ask: In1 as a solid GND pour and In2 as a +5V/+3V3 pour is standard
-# practice for a board with a switching buck regulator on it (shorter return
-# paths, better EMI) and this board already has one. Board Setup's exact
-# dielectric thickness/material is left at KiCad's defaults - set those in
-# the GUI if you have fab-specific requirements.
-board.layers.insert(1, LayerToken(ordinal=1, name='In1.Cu', type='signal'))
-board.layers.insert(2, LayerToken(ordinal=2, name='In2.Cu', type='signal'))
+# 6-layer stackup (2026-10-04, user decision): F.Cu(0)/B.Cu(31) come from
+# create_new(); four inner layers go in at ordinals 1-4.
+#   F.Cu   signal + parts
+#   In1.Cu GND plane  (solid - route_board.py won't route on it)
+#   In2.Cu signal
+#   In3.Cu signal
+#   In4.Cu +3V3 plane (solid - route_board.py won't route on it)
+#   B.Cu   signal
+# Every signal layer sits next to a solid plane. Was 4-layer with In1/In2 as
+# "planes" that the router actually ran traces through (review finding:
+# slotted ground); keeping In1 solid on 4 layers left 9 connections the
+# autorouter couldn't finish around U6's 0.5mm-pitch pins, so the user chose
+# 2 more layers over a slotted plane or hand-routing.
+for _ord, _name in ((1, "In1.Cu"), (2, "In2.Cu"), (3, "In3.Cu"), (4, "In4.Cu")):
+    board.layers.insert(_ord, LayerToken(ordinal=_ord, name=_name, type='signal'))
 
 net_registry = {}  # name -> number
 def net_number(name):
@@ -270,10 +438,12 @@ MARGIN = 2.0    # tight but leaves courtyard clearance - 1.27mm (50 mil) turned
 #
 # Together with the analog column this gives the board a deliberate
 # left-to-right partition, which is the real reason to do any of this:
-#   LEFT   analog   J4 + U5, quiet and thermally isolated
+#   LEFT   motor    U6 + J5, hot and electrically noisy
 #   MIDDLE mixed    MCU, crystal, power supply, decoupling
-#   RIGHT  motor    U6 + J5, hot and electrically noisy
-ORDER = [r for r in parts.keys() if r not in ("J6", "J4", "U5", "U6", "J5")]
+#   RIGHT  analog   J4 + U5, quiet and thermally isolated
+# (mirrored 2026-10-04 so U6's control pins face U1 - see COLUMNS SWAPPED)
+ORDER = [r for r in parts.keys()
+         if r not in ("J6", "J7", "J4", "U5", "U6", "J5") and r not in SATELLITES]
 
 
 def skyline_pack(refs, max_width, margin, sort_key=None, initial_skyline=None):
@@ -294,8 +464,7 @@ def skyline_pack(refs, max_width, margin, sort_key=None, initial_skyline=None):
     routes around it instead of needing a separate post-hoc overlap check."""
     sized = []
     for ref in refs:
-        fp = load_footprint(parts[ref]["footprint"])
-        x0, y0, x1, y1 = footprint_bbox(fp)
+        x0, y0, x1, y1 = item_bbox(ref)
         sized.append((ref, x1 - x0, y1 - y0, x0, y0, x1, y1))
     sized.sort(key=sort_key or (lambda t: t[1] * t[2]), reverse=True)  # default: largest area first
 
@@ -363,7 +532,10 @@ def skyline_pack(refs, max_width, margin, sort_key=None, initial_skyline=None):
         if pos0 is not None:
             y, x = pos0
             options.append((y + h + margin, x, False))
-        pos90 = best_position(h + margin)
+        # A cluster is never rotated: its satellites were placed on specific
+        # SIDES of the anchor, and rotating the block would need every member
+        # rotated with it - this file's transforms only handle 0/90.
+        pos90 = None if ref in CLUSTERS else best_position(h + margin)
         if pos90 is not None:
             y, x = pos90
             options.append((y + w + margin, x, True))
@@ -448,17 +620,13 @@ MOUNTING_HOLE_CLEARANCE = 5.0  # keepout radius around the hole center beyond it
 _hole_keepout = (MOUNTING_HOLE_INSET - BOARD_MARGIN) + MOUNTING_HOLE_CLEARANCE
 
 
-# Analog corner geometry (see the ORDER comment above for why this exists).
-# Reserved on the packed grid's LEFT edge specifically, not the right: x=0 is
-# the packed area's left edge no matter what the packer's final used_w turns
-# out to be, whereas a right-aligned reserve would be measured from max_width
-# (the candidate width being TRIED) and could end up floating outside the
-# actual used width when the packer finishes narrower than its target.
+# Analog column geometry (see the ORDER comment above for why this exists).
+# Since 2026-10-04 this is the column APPENDED on the right (the motor column
+# is the left skyline reserve) - see the COLUMNS SWAPPED note below.
 _j4_fp = load_footprint(parts["J4"]["footprint"])
 _j4x0, _j4y0, _j4x1, _j4y1 = footprint_bbox(_j4_fp)
 J4_W, J4_H = _j4x1 - _j4x0, _j4y1 - _j4y0
-_u5_fp = load_footprint(parts["U5"]["footprint"])
-_u5x0, _u5y0, _u5x1, _u5y1 = footprint_bbox(_u5_fp)
+_u5x0, _u5y0, _u5x1, _u5y1 = item_bbox("U5")   # U5's whole cluster, not just the chip
 U5_W, U5_H = _u5x1 - _u5x0, _u5y1 - _u5y0
 
 # Deliberately tighter than the general MARGIN: these two parts WANT to be
@@ -476,28 +644,33 @@ ANALOG_COL_H = J4_H + ANALOG_PAIR_GAP + U5_H + MARGIN
 # have to be measured from max_width (the candidate width being tried), and
 # any candidate that packed narrower than its target would leave the reserve
 # floating in space beyond the real board edge.
-_u6_fp = load_footprint(parts["U6"]["footprint"])
-_u6x0, _u6y0, _u6x1, _u6y1 = footprint_bbox(_u6_fp)
+_u6x0, _u6y0, _u6x1, _u6y1 = item_bbox("U6")   # U6's whole cluster, not just the chip
 U6_W, U6_H = _u6x1 - _u6x0, _u6y1 - _u6y0
 _j5_fp = load_footprint(parts["J5"]["footprint"])
 _j5x0, _j5y0, _j5x1, _j5y1 = footprint_bbox(_j5_fp)
 J5_W, J5_H = _j5x1 - _j5x0, _j5y1 - _j5y0
 
-MOTOR_GAP = 2.0        # between the packed grid's right edge and the column
+# COLUMNS SWAPPED 2026-10-04: the motor column is now the LEFT reserve and
+# the analog column is appended on the RIGHT. U6's control pins (STEP/DIR/
+# nSLEEP/STL_MODE/STL_REP/M0/M1, its right and top sides) used to face the
+# board's right edge and MH2's keepout, with the MCU on the far side of the
+# chip - the 6-layer autoroute still failed nSLEEP and STL_MODE on 6 of 6
+# attempts for exactly that reason. Mirrored, those pins face the board
+# interior and U1. U5 is symmetric enough not to care which edge it's on,
+# and the two columns are still at opposite ends (thermal separation).
+COLUMN_GAP = 2.0       # between the packed grid's right edge and the analog column
 MOTOR_PAIR_GAP = 2.0   # between U6 and J5 themselves
 MOTOR_COL_W = max(U6_W, J5_W)
+MOTOR_COL_H = U6_H + MOTOR_PAIR_GAP + J5_H + MARGIN
 
 
 def _initial_skyline(max_width):
     # Left reserve holds MH1's corner keepout AND, directly below it, the
-    # analog column - so the packer treats the whole strip as occupied and
-    # naturally pushes everything else away from it.
-    #
-    # No right-hand keepout any more: MH2 used to sit above the packed area's
-    # top-right corner, but the motor column now occupies the board's whole
-    # right edge, so MH2 lands in THAT instead and is reserved there.
-    left_w = max(_hole_keepout, ANALOG_COL_W)
-    left_h = _hole_keepout + ANALOG_COL_H
+    # motor column - so the packer treats the whole strip as occupied and
+    # naturally pushes everything else away from it. No right-hand keepout:
+    # the appended analog column occupies the right edge, under MH2.
+    left_w = max(_hole_keepout, MOTOR_COL_W + MARGIN)
+    left_h = _hole_keepout + MOTOR_COL_H
     return [
         (0.0, left_w, left_h),
         (left_w, max_width - left_w, 0.0),
@@ -515,8 +688,7 @@ import math
 
 _total_area = 0.0
 for _ref in ORDER:
-    _fp = load_footprint(parts[_ref]["footprint"])
-    _x0, _y0, _x1, _y1 = footprint_bbox(_fp)
+    _x0, _y0, _x1, _y1 = item_bbox(_ref)
     _total_area += (_x1 - _x0 + MARGIN) * (_y1 - _y0 + MARGIN)
 
 # Aspect ratios span narrow-and-tall to wide-and-short; sqrt(area*aspect)
@@ -532,10 +704,10 @@ _candidates = sorted({round(math.sqrt(_total_area * aspect), 1)
 # formula says. The left reserve now also carries the analog column, so the
 # minimum is that reserve plus the right hole keepout plus real room for at
 # least the widest single part to still land between them.
-_min_width = max(_hole_keepout, ANALOG_COL_W) + _hole_keepout + 2 * MARGIN
+_min_width = max(_hole_keepout, MOTOR_COL_W + MARGIN) + _hole_keepout + 2 * MARGIN
 _candidates = [w for w in _candidates if w > _min_width]
 assert _candidates, (
-    f"no candidate width survives the {_min_width:.1f}mm minimum - the analog "
+    f"no candidate width survives the {_min_width:.1f}mm minimum - the motor "
     f"column plus a hole keepout no longer fits any swept width")
 
 _best = None  # (area, width, placed_rel, rotated_refs, used_w, used_h)
@@ -551,38 +723,32 @@ print(f"width sweep: tried {len(_candidates)} candidate widths "
       f"({min(_candidates):.1f}-{max(_candidates):.1f}mm), best was "
       f"{pack_width:.1f}mm target -> {used_w:.1f}x{used_h:.1f}mm actual")
 
-# Analog pair, placed by hand into the column the skyline reserved above.
-# J4 sits directly under MH1's keepout (so its pigtail exits at the board's
-# top-left, away from J5's motor wires at the other end), with U5 stacked
-# immediately below it - ANALOG_PAIR_GAP apart, the tightest spacing on the
-# whole board.
-_analog_x = (ANALOG_COL_W - MARGIN)
-_j4_left = (_analog_x - J4_W) / 2
-_j4_top = _hole_keepout
-placed_rel["J4"] = (_j4_left - _j4x0, _j4_top - _j4y0)
-_u5_left = (_analog_x - U5_W) / 2
-_u5_top = _j4_top + J4_H + ANALOG_PAIR_GAP
-placed_rel["U5"] = (_u5_left - _u5x0, _u5_top - _u5y0)
-
-# The packer computes used_w/used_h only over the parts IT placed, so the
-# hand-placed analog column has to be folded in explicitly - otherwise a
-# board sized from used_h alone could crop U5 right off the bottom edge of
-# its own reserve. (Same reason J6's strip height is added to board_height
-# below rather than assumed to already be inside used_h.)
-used_w = max(used_w, _analog_x)
-used_h = max(used_h, _u5_top + U5_H)
-
-# Motor column, appended past the packed grid's right edge. U6 sits under
-# MH2's corner keepout with J5 immediately below it, so the four phase traces
-# run straight from the driver's output pins into the connector with nothing
-# in between.
-_motor_left = used_w + MOTOR_GAP
+# Motor pair, placed by hand into the column the skyline reserved above: U6
+# directly under MH1's keepout with J5 immediately below it, so the four
+# phase traces run straight from the driver's output pins into the
+# connector, and U6's control pins face right, into the board, toward U1.
 _u6_top = _hole_keepout
 _j5_top = _u6_top + U6_H + MOTOR_PAIR_GAP
-placed_rel["U6"] = (_motor_left + (MOTOR_COL_W - U6_W) / 2 - _u6x0, _u6_top - _u6y0)
-placed_rel["J5"] = (_motor_left + (MOTOR_COL_W - J5_W) / 2 - _j5x0, _j5_top - _j5y0)
-used_w = _motor_left + MOTOR_COL_W
+placed_rel["U6"] = ((MOTOR_COL_W - U6_W) / 2 - _u6x0, _u6_top - _u6y0)
+placed_rel["J5"] = ((MOTOR_COL_W - J5_W) / 2 - _j5x0, _j5_top - _j5y0)
+
+# The packer computes used_w/used_h only over the parts IT placed, so the
+# hand-placed column has to be folded in explicitly - otherwise a board
+# sized from used_h alone could crop J5 right off the bottom of its reserve.
+used_w = max(used_w, MOTOR_COL_W)
 used_h = max(used_h, _j5_top + J5_H)
+
+# Analog column, appended past the packed grid's right edge: J4 under MH2's
+# corner keepout (its pigtail exits top-right, away from J5's motor wires),
+# U5 stacked ANALOG_PAIR_GAP below it - the tightest spacing on the board.
+_analog_left = used_w + COLUMN_GAP
+_analog_w = ANALOG_COL_W - MARGIN
+_j4_top = _hole_keepout
+placed_rel["J4"] = (_analog_left + (_analog_w - J4_W) / 2 - _j4x0, _j4_top - _j4y0)
+_u5_top = _j4_top + J4_H + ANALOG_PAIR_GAP
+placed_rel["U5"] = (_analog_left + (_analog_w - U5_W) / 2 - _u5x0, _u5_top - _u5y0)
+used_w = _analog_left + _analog_w
+used_h = max(used_h, _u5_top + U5_H)
 
 # J6 gets its own dedicated strip below the packed interior grid, centered
 # in X, with 2 more mounting holes (MH3/MH4) flanking it at the bottom
@@ -601,6 +767,31 @@ j6_w, j6_h = j6x1 - j6x0, j6y1 - j6y0
 j6_target_left = (used_w - j6_w) / 2
 j6_target_top = used_h + J6_GAP
 placed_rel["J6"] = (j6_target_left - j6x0, j6_target_top - j6y0)
+
+# J7 (home/limit switch, added 2026-10-04) is an off-board wire connection
+# like J6, so it gets the same treatment: pulled out of the general packer
+# (which would bury it mid-board) and put in the bottom edge strip, left of
+# J6, top-aligned with it. Must stay clear of MH3's corner keepout.
+J7_GAP = 3.0
+j7_fp = load_footprint(parts["J7"]["footprint"])
+j7x0, j7y0, j7x1, j7y1 = footprint_bbox(j7_fp)
+j7_left = j6_target_left - J7_GAP - (j7x1 - j7x0)
+_mh3_clear = (MOUNTING_HOLE_INSET - BOARD_MARGIN) + MOUNTING_HOLE_CLEARANCE
+assert j7_left >= _mh3_clear, (
+    f"J7 at x={j7_left:.1f} would sit in MH3's keepout (needs >= {_mh3_clear:.1f})")
+placed_rel["J7"] = (j7_left - j7x0, j6_target_top - j7y0)
+assert (j7y1 - j7y0) <= j6_h, "J7 is taller than the J6 strip it shares"
+
+# Expand every cluster: satellites ride along at their fixed offsets from
+# wherever the packer (or the analog/motor column code) put the anchor.
+for _anchor, _members in cluster_members.items():
+    _ax, _ay = placed_rel[_anchor]
+    for _ref, (_dx, _dy, _angle) in _members.items():
+        placed_rel[_ref] = (_ax + _dx, _ay + _dy)
+        if _angle == 90:
+            rotated_refs.add(_ref)
+        else:
+            rotated_refs.discard(_ref)
 
 placed = {ref: (x + BOARD_MARGIN, y + BOARD_MARGIN) for ref, (x, y) in placed_rel.items()}
 if rotated_refs:
@@ -646,7 +837,10 @@ if _d_j4_u5 > 12.0:
         f"analog placement: J4<->U5 is {_d_j4_u5:.1f}mm - the cold-junction "
         f"reference only works if these two stay near-isothermal, so they "
         f"must be adjacent. Check the ANALOG_COL_* reserve.")
-if _d_u6_j5 > 12.0:
+# 14mm (was 12): measured origin-to-origin, so it now includes U6's own
+# bottom-row satellites (C18/C22/R4/R5) between the chip and J5 - J5 still
+# sits MOTOR_PAIR_GAP below the cluster edge, the phase traces didn't grow.
+if _d_u6_j5 > 14.0:
     raise RuntimeError(
         f"motor placement: U6<->J5 is {_d_u6_j5:.1f}mm - the phase loop is the "
         f"noisiest current path on the board and needs to stay short. Check "
@@ -1069,6 +1263,34 @@ for _i in range(THERMAL_VIA_GRID):
             layers=["F.Cu", "B.Cu"], net=_gnd_net,
             tstamp=str(uuid_module.uuid4())))
         _thermal_vias += 1
+from kiutils.items.brditems import Segment
+
+# F1's fuse holder (Keystone 3568) has TWO pads per terminal (3.4mm apart,
+# 0.62mm copper gap), joined physically by the metal clip - but KiCad needs
+# them joined in copper too, and FreeRouting left exactly these two links
+# unrouted on every 6-layer attempt. A straight strap between same-numbered
+# pads, entirely inside the holder's own footprint (no other net can be in
+# that gap), is deterministic and DRC-checked like any other copper.
+_f1 = next(fp for fp in board.footprints if fp.properties.get("Reference") == "F1")
+_fx, _fy, _fa = _f1.position.X, _f1.position.Y, _f1.position.angle or 0
+_by_num = {}
+for _pad in _f1.pads:
+    _lx, _ly = _pad.position.X, _pad.position.Y
+    _ax, _ay = (_fx + _ly, _fy - _lx) if _fa == 90 else (_fx + _lx, _fy + _ly)
+    _by_num.setdefault(str(_pad.number), []).append((_ax, _ay, _pad.net))
+_straps = 0
+for _num, _pts in _by_num.items():
+    if len(_pts) != 2 or _pts[0][2] is None:
+        continue
+    (_x1, _y1, _net), (_x2, _y2, _) = _pts
+    for _layer in ("F.Cu", "B.Cu"):
+        board.traceItems.append(Segment(
+            start=Position(round(_x1, 3), round(_y1, 3)), end=Position(round(_x2, 3), round(_y2, 3)),
+            width=1.0, layer=_layer, net=_net.number, tstamp=str(uuid_module.uuid4())))
+    _straps += 1
+assert _straps == 2, f"expected 2 F1 terminal straps, made {_straps}"
+print("Added F1 terminal straps (both pad pairs, F.Cu + B.Cu)")
+
 print(f"Added {_thermal_vias} thermal vias under U6's exposed pad "
       f"({THERMAL_VIA_GRID}x{THERMAL_VIA_GRID} @ {THERMAL_VIA_PITCH}mm, "
       f"{THERMAL_VIA_SIZE}/{THERMAL_VIA_DRILL}mm, net GND)")
@@ -1324,7 +1546,13 @@ print("Wrote", PCB)
 text = open(PCB, encoding="utf-8").read()
 for ref, (dx, dy) in ref_label_pos.items():
     old = f'(property "Reference" "{ref}")'
-    new = (f'(property "Reference" "{ref}" (at {dx} {dy} 0) (layer "F.SilkS") '
+    # Cluster members (anchor + satellites) sit ~2mm apart BY DESIGN, so
+    # there's no clear spot for a readable 0.8mm label next to each one -
+    # their references go on F.Fab (the assembly drawing, which is where an
+    # assembler or a debugging human actually looks them up) instead of
+    # silkscreen they'd only smear across neighboring pads.
+    layer = "F.Fab" if (ref in CLUSTERS or ref in SATELLITES) else "F.SilkS"
+    new = (f'(property "Reference" "{ref}" (at {dx} {dy} 0) (layer "{layer}") '
            f'(effects (font (size 0.8 0.8) (thickness 0.12))))')
     count = text.count(old)
     assert count == 1, f"expected exactly 1 bare Reference property for {ref}, found {count}"

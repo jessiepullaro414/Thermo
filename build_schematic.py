@@ -251,7 +251,7 @@ def add_label(text, x, y, angle):
                              uuid=U()))
 
 
-def _instance(lib_id, ref, value, x, y, ref_hidden=False):
+def _instance(lib_id, ref, value, x, y, ref_hidden=False, footprint=None, lcsc=None):
     sym, _, _, h = lib_symbols[lib_id]
     inst = SchematicSymbol()
     inst.libId = lib_id
@@ -260,7 +260,11 @@ def _instance(lib_id, ref, value, x, y, ref_hidden=False):
     inst.inBom = not ref.startswith("#")
     inst.onBoard = True
     inst.uuid = U()
-    fp = next((p.value for p in sym.properties if p.key == "Footprint"), "")
+    # Per-instance footprint override: a generic symbol (C_V, L_H) carries a
+    # 0603/1210 default, but a part whose real VOLTAGE or CURRENT rating
+    # needs a bigger case (C1/C19 10uF 50V, C2 22uF 25V, L1's power
+    # inductor) has to be able to say so without a whole new symbol.
+    fp = footprint or next((p.value for p in sym.properties if p.key == "Footprint"), "")
     ref_eff = Effects(font=Font(width=1.27, height=1.27), hide=ref_hidden)
     val_y = y - sym.properties[1].position.Y   # sheet Y-down flip of value pos
     ref_y = y - sym.properties[0].position.Y
@@ -271,6 +275,14 @@ def _instance(lib_id, ref, value, x, y, ref_hidden=False):
         Property(key="Footprint", value=fp, id=2, position=Position(x, y, 0),
                  effects=Effects(font=Font(width=1.27, height=1.27), hide=True)),
     ]
+    # LCSC part number: the EXACT part the assembler places. Without it,
+    # JLCPCB matches by value string alone - which on 2026-10-02 put a 10V
+    # 10uF cap on the 12V rail and a 150mA signal inductor in the buck. The
+    # value string says what the part is for; this says which part it IS.
+    if lcsc:
+        inst.properties.append(Property(
+            key="LCSC", value=lcsc, id=len(inst.properties), position=Position(x, y, 0),
+            effects=Effects(font=Font(width=1.27, height=1.27), hide=True)))
     for pin in sym.pins:
         inst.pins[pin.number] = U()
     sch.schematicSymbols.append(inst)
@@ -298,7 +310,7 @@ def place_pwr_flag(net, x, y):
     _instance(f"{LIB}:PWR_FLAG_{net}", f"#FLG{flg_count:03d}", net, x, y, ref_hidden=True)
 
 
-def place(lib_id, ref, value, x, y, conn=None):
+def place(lib_id, ref, value, x, y, conn=None, footprint=None, lcsc=None):
     """Place a part. conn maps pin number -> one of:
          ('wire',)                   no stub; a wire will be drawn to the pin later
          ('label', NAME[, stub_len]) stub outward + local label
@@ -318,7 +330,7 @@ def place(lib_id, ref, value, x, y, conn=None):
     x, y = snap(x), snap(y)
     conn = {str(k): v for k, v in (conn or {}).items()}
     sym, side_map, w, h = lib_symbols[lib_id]
-    _instance(lib_id, ref, value, x, y)
+    _instance(lib_id, ref, value, x, y, footprint=footprint, lcsc=lcsc)
 
     for pin in sym.pins:
         num = pin.number
@@ -430,6 +442,10 @@ register_symbol(f"{LIB}:Fuse", "F", "2A holder for Littelfuse 297-series MINI bl
 register_symbol(f"{LIB}:TVS_V", "D", "SMCJ33A", "Diode_SMD:D_SMC",
                 {'T': [P(1, "~", "passive")], 'B': [P(2, "~", "passive")]},
                 hide_pin_names=True)
+# Small-signal diode, pin 1 = cathode (KiCad's D_SOD-123 pad 1 is K).
+register_symbol(f"{LIB}:D_V", "D", "1N4148W", "Diode_SMD:D_SOD-123",
+                {'T': [P(1, "K", "passive")], 'B': [P(2, "A", "passive")]},
+                hide_pin_names=True)
 register_symbol(f"{LIB}:C_V", "C", "100nF", "Capacitor_SMD:C_0603_1608Metric",
                 {'T': [P(1, "~", "passive")], 'B': [P(2, "~", "passive")]},
                 hide_pin_names=True)
@@ -439,14 +455,17 @@ register_symbol(f"{LIB}:L_H", "L", "10uH", "Inductor_SMD:L_1210_3225Metric",
 register_symbol(f"{LIB}:R_V", "R", "10k", "Resistor_SMD:R_0603_1608Metric",
                 {'T': [P(1, "~", "passive")], 'B': [P(2, "~", "passive")]},
                 hide_pin_names=True)
-# Real footprint has 4 pads, not 2: standard 3225 4-pad crystal packages wire
-# pin1+pin3 as one crystal terminal and pin2+pin4 as the other (redundant
-# pads for mechanical stability/lower ESR, not separate case-ground pins) -
-# so pins 3/4 need to be defined and tied to the same nets as 1/2, or KiCad's
-# "Update PCB from Schematic" reports them as having no matching schematic pin.
+# Real footprint has 4 pads: on a 3225 4-pad crystal the crystal itself is
+# between pins 1 and 3 (DIAGONAL corners), and pins 2/4 are the metal lid -
+# KiCad's own Crystal_GND24 symbol for this footprint numbers it exactly
+# that way, as does every 3225 datasheet checked (TXC 7M, Yangxing X322).
+# FIXED 2026-10-02: this used to say pin1+pin3 were one terminal and 2+4 the
+# other, which put OSC_IN on BOTH crystal terminals (crystal shorted, never
+# oscillates) and OSC_OUT on the lid. Pin numbers below are the real ones;
+# the R side still faces U1 so the OSC_IN/OSC_OUT wires stay straight.
 register_symbol(f"{LIB}:XTAL", "Y", "8MHz", "Crystal:Crystal_SMD_3225-4Pin_3.2x2.5mm",
-                {'R': [P(1, "OSC_IN", "passive"), P(2, "OSC_OUT", "passive")],
-                 'L': [P(3, "OSC_IN", "passive"), P(4, "OSC_OUT", "passive")]},
+                {'R': [P(1, "OSC_IN", "passive"), P(3, "OSC_OUT", "passive")],
+                 'L': [P(2, "LID", "passive"), P(4, "LID", "passive")]},
                 hide_pin_names=True)
 # Real part, real pinout (Nexperia PMV37ENEA SOT-23/TO-236AB, verified
 # against the actual datasheet's pinning table): pin1=Gate, pin2=Source,
@@ -531,7 +550,16 @@ MCU_LEFT = [P(11, "OSC_IN", "passive"), P(12, "OSC_OUT", "passive"),
 MCU_RIGHT = [P(32, "SPI_SCK", "output"), P(33, "SPI_SOUT", "output"),
              P(31, "SPI_SIN", "input"), P(34, "SPI_CS", "output"),
              P(38, "STEP", "output"), P(37, "DIR", "output"),
-             P(36, "nSLEEP", "output"), P(35, "nFAULT", "input")]
+             P(36, "nSLEEP", "output"), P(35, "nFAULT", "input"),
+             # Added 2026-10-04 (review finding: step counting alone can't
+             # recover actuator position after a reset, jam or power loss).
+             # Pins 23/24/39 are plain GPIO per manifold-pcb's NXP-RM-verified
+             # S32K144 pin map (its D11/D12/D17). HOME_SW = limit/home switch
+             # input (J7); STL_MODE/STL_REP = U6's stall-detection control and
+             # report, so firmware can learn a stall threshold and use stall
+             # as a jam detector / homing backup to the switch.
+             P(23, "HOME_SW", "input"), P(24, "STL_MODE", "output"),
+             P(39, "STL_REP", "input")]
 register_symbol(f"{LIB}:MCU_STM32", "U", "NXP S32K144 automotive (AEC-Q100)",
                 "Package_QFP:LQFP-64_10x10mm_P0.5mm",
                 {'L': MCU_LEFT,
@@ -804,7 +832,8 @@ place(f"{LIB}:Fuse", "F1", "Mini blade holder, 2A Littelfuse 297 fuse (SAE J2077
       conn={'1': ('pwr', 'VIN'), '2': ('wire',)})
 place(f"{LIB}:MOSFET_N", "Q1", "PMV37ENEA automotive (AEC-Q101)", 85, RAIL,
       conn={'2': ('wire',), '3': ('wire',),
-            '1': ('label', 'GATE_DRV', 7.62)})
+            '1': ('label', 'GATE_DRV', 7.62)},
+      lcsc="C3647059")
 # LM74700-Q1: real pins verified against TI's datasheet. ANODE=battery-side
 # (same net as Q1's Source), CATHODE=downstream-side (same net as Q1's
 # Drain), EN tied to ANODE for always-on, VCAP needs an external charge-pump
@@ -827,13 +856,40 @@ place(f"{LIB}:IC_IdealDiode", "U3", "LM74700-Q1 (AEC-Q100 G1)", 85, 85,
             # diff during verification - don't reuse 5.08 here.
             '2': ('pwr', 'GND', 7.62),
             '5': ('label', 'GATE_DRV', 5.08), '4': ('label', 'VIN_PROT', 5.08),
-            '3': ('label', 'VIN_FUSED', 5.08), '1': ('label', 'VCAP', 5.08)})
-place(f"{LIB}:C_V", "C10", "100nF charge-pump cap (AEC-Q200)", 60, 100,
-      conn={'1': ('label', 'VCAP'), '2': ('label', 'VIN_FUSED')})
-place(f"{LIB}:TVS_V", "D1", "SMCJ33A automotive (AEC-Q101)", 113, 70,
-      conn={'1': ('label', 'VIN_PROT'), '2': ('pwr', 'GND')})
-place(f"{LIB}:C_V", "C1", "10uF X7R (AEC-Q200)", 150, 70,
-      conn={'1': ('label', 'VIN_PROT'), '2': ('pwr', 'GND')})
+            '3': ('label', 'VIN_FUSED', 5.08), '1': ('label', 'VCAP', 5.08)},
+      lcsc="C2941042")
+place(f"{LIB}:C_V", "C10", "100nF X7R 50V (LM74700 VCAP)", 60, 100,
+      conn={'1': ('label', 'VCAP'), '2': ('label', 'VIN_FUSED')}, lcsc="C14663")
+# TVS: SMCJ24A, not SMCJ33A (changed 2026-10-02). The buck (U2,
+# LMR33630) has a 38V ABSOLUTE MAX on VIN. SMCJ33A only starts conducting
+# at 36.7-40.6V and clamps at up to 53.3V - it let VIN_PROT sit above the
+# buck's abs max for the whole transient, i.e. it protected everything
+# except the part that needed it most. SMCJ24A: 24V standoff (a 24V
+# jump-start doesn't make it conduct), 26.7-29.5V breakdown, 38.9V clamp
+# at its full 38.6A rating - under 38V at any realistic surge current.
+# Honest limit: a full unsuppressed ISO 7637 load dump carries more energy
+# than any SMC-size TVS absorbs; that's the alternator's job to suppress.
+# 2026-10-04: now the AEC-Q101 SMCJ24AQ-13-F (same 24V/26.7-29.5V/38.9V
+# electricals). And the margin argument above is now real, not "at realistic
+# currents": U2 is a 60V part (LMR36015-Q1, 66V abs max), so the weakest part
+# on VIN_PROT is U6 at 50V abs max - above SMCJ24A's 38.9V max clamp even
+# with ~10% added for a hot TVS. Every VIN_PROT cap is 50V-rated.
+place(f"{LIB}:TVS_V", "D1", "SMCJ24AQ-13-F TVS (AEC-Q101)", 113, 70,
+      conn={'1': ('label', 'VIN_PROT'), '2': ('pwr', 'GND')}, lcsc="C1976646")
+# Buck input caps, per TI LMR33630-Q1 datasheet 8.2.2.6: >=10uF ceramic
+# "rated for at least the maximum input voltage ... preferably twice", PLUS
+# a 220nF-class HF cap "as close as possible", and on the RNX package the
+# two VIN/PGND pairs sit on opposite sides so TI's own BOM uses one HF cap
+# per pair (C25 at pins 1/2, C26 at pins 10/11). C1 used to be a lone
+# value-only "10uF" that JLCPCB matched to a 10V 0603 part, with no HF caps
+# at all.
+place(f"{LIB}:C_V", "C1", "10uF X7R 50V 1210 (buck CIN)", 150, 70,
+      conn={'1': ('label', 'VIN_PROT'), '2': ('pwr', 'GND')},
+      footprint="Capacitor_SMD:C_1210_3225Metric", lcsc="C138687")
+place(f"{LIB}:C_V", "C25", "220nF X7R 50V (buck CHF, VIN pin 2)", 330, 70,
+      conn={'1': ('label', 'VIN_PROT'), '2': ('pwr', 'GND')}, lcsc="C64705")
+place(f"{LIB}:C_V", "C26", "220nF X7R 50V (buck CHF, VIN pin 10)", 345, 70,
+      conn={'1': ('label', 'VIN_PROT'), '2': ('pwr', 'GND')}, lcsc="C64705")
 
 # VIN and GND both come from off-sheet (the battery, via J1) with nothing
 # HERE electrically "driving" them, per ERC - a real PWR_FLAG (not a supply
@@ -856,22 +912,47 @@ add_wire(gnd_x, snap(gnd_y + 10), gnd_x, gnd_y)
 # own instruction, BOOT needs a cap to SW, VCC (internal 5V rail, don't load)
 # needs its own decoupling cap, PG (power-good) unused here.
 y_u2 = RAIL - off(f"{LIB}:IC_Buck", 2)[1]      # align U2 pin 2 (VIN) with the rail
-place(f"{LIB}:IC_Buck", "U2", "LMR33630-Q1 (AEC-Q100 G1)", 170, y_u2,
+# *** 2026-10-04: LMR36015AQRNXRQ1 replaces LMR33630 *** (review finding).
+# The LMR33630's 38V abs max sat BELOW the TVS's 38.9V max clamp - no real
+# margin. LMR36015-Q1 is a 60V (66V abs max), 1.5A, 400kHz part in the SAME
+# RNX0012B/C package with the SAME pinout (checked pin by pin against TI
+# SNVSAY8D), so the footprint is unchanged. 1.5A is still ~10x this board's
+# 5V load. And it's the genuine AEC-Q100 part, in stock at JLCPCB - not a
+# commercial stand-in. Support parts follow TI's Table 3 for 400kHz/5V:
+# L = 15uH, COUT 3 x 22uF, RFBT/RFBB = 100k/24.9k with CFF = 20pF,
+# CIN = 4.7uF+ (C1 is 10uF) + 2 x 220nF. L1 must not saturate below
+# ILIMIT (2.07A max) and ideally not below ISC (2.8A max): SRN6045TA-150M
+# saturates at 3.8A and is AEC-Q200.
+place(f"{LIB}:IC_Buck", "U2", "LMR36015AQRNXRQ1 60V 400kHz (AEC-Q100)", 170, y_u2,
       conn={'2': ('wire',), '10': ('label', 'VIN_PROT', 5.08),
             '1': ('pwr', 'GND', 5.08), '11': ('pwr', 'GND', 5.08),
             '12': ('wire',), '4': ('label', 'BOOT_CAP'),
             '7': ('label', 'FB'), '9': ('label', 'VIN_PROT', 5.08),
             '5': ('label', 'VCC_INT'), '8': ('nc',),
-            '6': ('pwr', 'GND'), '3': ('label', 'SW')})
-place(f"{LIB}:C_V", "C11", "100nF BOOT cap (AEC-Q200)", 195, 90,
-      conn={'1': ('label', 'BOOT_CAP'), '2': ('label', 'SW')})
-place(f"{LIB}:C_V", "C12", "1uF VCC decouple (AEC-Q200)", 218, 90,
-      conn={'1': ('label', 'VCC_INT'), '2': ('pwr', 'GND')})
+            '6': ('pwr', 'GND'), '3': ('label', 'SW')},
+      lcsc="C2863325")
+place(f"{LIB}:C_V", "C11", "100nF X7R 50V (BOOT)", 195, 90,
+      conn={'1': ('label', 'BOOT_CAP'), '2': ('label', 'SW')}, lcsc="C14663")
+place(f"{LIB}:C_V", "C12", "1uF X5R 50V (VCC)", 218, 90,
+      conn={'1': ('label', 'VCC_INT'), '2': ('pwr', 'GND')}, lcsc="C15849")
 y_l1 = pin_pos[("U2", "12")][1] - off(f"{LIB}:L_H", 1)[1]
-place(f"{LIB}:L_H", "L1", "10uH power (AEC-Q200)", 205, y_l1,
-      conn={'1': ('wire',), '2': ('pwr', '+5V')})
-place(f"{LIB}:C_V", "C2", "22uF X7R (AEC-Q200)", 232, 70,
-      conn={'1': ('pwr', '+5V'), '2': ('pwr', 'GND')})
+place(f"{LIB}:L_H", "L1", "15uH 3.8Asat (Bourns SRN6045TA-150M, AEC-Q200)", 205, y_l1,
+      conn={'1': ('wire',), '2': ('pwr', '+5V')},
+      footprint="Inductor_SMD:L_Bourns_SRN6045TA", lcsc="C1330797")
+# 25V X7R 1210: at 5V DC bias a 22uF/25V/1210 keeps most of its rated
+# capacitance; the old 22uF/6.3V/0603 X5R JLCPCB matched kept ~25% of it.
+# Three of them (C2/C27/C28) = TI's nominal COUT for 400kHz/5V.
+place(f"{LIB}:C_V", "C2", "22uF X7R 25V 1210 (buck COUT)", 232, 70,
+      conn={'1': ('pwr', '+5V'), '2': ('pwr', 'GND')},
+      footprint="Capacitor_SMD:C_1210_3225Metric", lcsc="C309062")
+place(f"{LIB}:C_V", "C27", "22uF X7R 25V 1210 (buck COUT)", 360, 70,
+      conn={'1': ('pwr', '+5V'), '2': ('pwr', 'GND')},
+      footprint="Capacitor_SMD:C_1210_3225Metric", lcsc="C309062")
+place(f"{LIB}:C_V", "C28", "22uF X7R 25V 1210 (buck COUT)", 375, 70,
+      conn={'1': ('pwr', '+5V'), '2': ('pwr', 'GND')},
+      footprint="Capacitor_SMD:C_1210_3225Metric", lcsc="C309062")
+place(f"{LIB}:C_V", "C29", "20pF C0G 50V (FB feed-forward CFF)", 390, 70,
+      conn={'1': ('pwr', '+5V'), '2': ('label', 'FB')}, lcsc="C1648")
 # FB divider - real bug found in final review, not just an unverified
 # placeholder: TI's own datasheet (Section 8.2.2.3) gives Vout = VREF x
 # (RFBT/RFBB + 1), VREF = 1V nominal, and TI's own worked 5V example uses
@@ -884,10 +965,10 @@ place(f"{LIB}:C_V", "C2", "22uF X7R (AEC-Q200)", 232, 70,
 # RFBT held at 10k: 10k / (5V/1V - 1) = 2.5k, standard E96 value 2.49k
 # (suspiciously exactly TI's own 24.9k scaled by 10x - 3.3k was likely a
 # typo/substitution for 2.49k at some point, not a deliberate choice).
-place(f"{LIB}:R_V", "R2", "10k (AEC-Q200)", 155, 128,
-      conn={'1': ('pwr', '+5V'), '2': ('label', 'FB')})
-place(f"{LIB}:R_V", "R3", "2.49k (AEC-Q200)", 155, 148,
-      conn={'1': ('label', 'FB'), '2': ('pwr', 'GND')})
+place(f"{LIB}:R_V", "R2", "100k 1% FB top", 155, 128,
+      conn={'1': ('pwr', '+5V'), '2': ('label', 'FB')}, lcsc="C25803")
+place(f"{LIB}:R_V", "R3", "24.9k 1% FB bottom", 155, 148,
+      conn={'1': ('label', 'FB'), '2': ('pwr', 'GND')}, lcsc="C25962")
 
 # +5V exists ONLY as the intermediate step between the 12V buck (U2) and the
 # 3.3V LDO (U4) - nothing on Thermo consumes it directly. (An older revision
@@ -898,11 +979,12 @@ place(f"{LIB}:R_V", "R3", "2.49k (AEC-Q200)", 155, 148,
 # 12V->3.3V LDO would burn ~2.9W at this board's load, and the buck's own
 # efficiency is far better handling the big step down first.
 # TLV733P-Q1 real pinout verified against TI's datasheet (DBV, 5-pin SOT-23).
-place(f"{LIB}:IC_LDO33", "U4", "TLV733P-Q1 (AEC-Q100 G1)", 275, RAIL,
+place(f"{LIB}:IC_LDO33", "U4", "TLV73333PQDBVRQ1 3.3V (AEC-Q100 G1)", 275, RAIL,
       conn={'1': ('pwr', '+5V'), '5': ('pwr', '+3V3'), '2': ('pwr', 'GND'),
-            '3': ('pwr', '+5V')})
-place(f"{LIB}:C_V", "C3", "1uF X7R (AEC-Q200)", 305, 70,
-      conn={'1': ('pwr', '+3V3'), '2': ('pwr', 'GND')})
+            '3': ('pwr', '+5V')},
+      lcsc="C2862550")
+place(f"{LIB}:C_V", "C3", "1uF X5R 50V (LDO out)", 305, 70,
+      conn={'1': ('pwr', '+3V3'), '2': ('pwr', 'GND')}, lcsc="C15849")
 
 # rail wires
 wire_pins("F1", 2, "Q1", 2, label="VIN_FUSED")
@@ -936,26 +1018,30 @@ place(f"{LIB}:MCU_STM32", "U1", "NXP S32K144 automotive (AEC-Q100)", 110, 250,
             # wire alignment (they aren't row-aligned with U1 at all).
 
 y_y1 = pin_pos[("U1", "11")][1] - off(f"{LIB}:XTAL", 1)[1]
-place(f"{LIB}:XTAL", "Y1", "8MHz (AEC-Q200)", 65, y_y1,
-      conn={'1': ('wire',), '2': ('wire',),
-            '3': ('label', 'OSC_IN'), '4': ('label', 'OSC_OUT')})
+# Crystal: 8MHz, 12pF load (Yangxing X322508MSB4SI, LCSC C367183). Load
+# caps check: CL = C4*C5/(C4+C5) + Cstray = 9pF + ~3pF = 12pF - so 18pF
+# caps are CORRECT for a 12pF crystal, not a mismatch.
+place(f"{LIB}:XTAL", "Y1", "8MHz 12pF (Yangxing X322508MSB4SI)", 65, y_y1,
+      conn={'1': ('wire',), '3': ('wire',),
+            '2': ('pwr', 'GND', 2.54), '4': ('pwr', 'GND', 7.62)},
+      lcsc="C367183")
 wire_pins("Y1", 1, "U1", 11, label="OSC_IN")
-wire_pins("Y1", 2, "U1", 12, label="OSC_OUT")
-place(f"{LIB}:C_V", "C4", "18pF (AEC-Q200)", 45, y_y1 + 30,
-      conn={'1': ('label', 'OSC_IN'), '2': ('pwr', 'GND')})
-place(f"{LIB}:C_V", "C5", "18pF (AEC-Q200)", 68, y_y1 + 30,
-      conn={'1': ('label', 'OSC_OUT'), '2': ('pwr', 'GND')})
+wire_pins("Y1", 3, "U1", 12, label="OSC_OUT")
+place(f"{LIB}:C_V", "C4", "18pF C0G 50V", 45, y_y1 + 30,
+      conn={'1': ('label', 'OSC_IN'), '2': ('pwr', 'GND')}, lcsc="C1647")
+place(f"{LIB}:C_V", "C5", "18pF C0G 50V", 68, y_y1 + 30,
+      conn={'1': ('label', 'OSC_OUT'), '2': ('pwr', 'GND')}, lcsc="C1647")
 
-place(f"{LIB}:C_V", "C6", "100nF (AEC-Q200)", 150, 190,
-      conn={'1': ('pwr', '+3V3'), '2': ('pwr', 'GND')})
-place(f"{LIB}:C_V", "C7", "100nF (AEC-Q200)", 170, 190,
-      conn={'1': ('pwr', '+3V3'), '2': ('pwr', 'GND')})
-place(f"{LIB}:L_H", "L2", "ferrite bead (AEC-Q200)", 150, 210,
-      conn={'1': ('pwr', '+3V3'), '2': ('label', 'VDDA')})
-place(f"{LIB}:C_V", "C8", "1uF (AEC-Q200)", 175, 210,
-      conn={'1': ('label', 'VDDA'), '2': ('pwr', 'GND')})
-place(f"{LIB}:R_V", "R1", "10k pull-up (AEC-Q200)", 150, 300,
-      conn={'1': ('pwr', '+3V3'), '2': ('label', 'RESET')})
+place(f"{LIB}:C_V", "C6", "100nF X7R 50V", 150, 190,
+      conn={'1': ('pwr', '+3V3'), '2': ('pwr', 'GND')}, lcsc="C14663")
+place(f"{LIB}:C_V", "C7", "100nF X7R 50V", 170, 190,
+      conn={'1': ('pwr', '+3V3'), '2': ('pwr', 'GND')}, lcsc="C14663")
+place(f"{LIB}:L_H", "L2", "ferrite 1k@100MHz 2.5A (FBMH3225HM102NT)", 150, 210,
+      conn={'1': ('pwr', '+3V3'), '2': ('label', 'VDDA')}, lcsc="C21520")
+place(f"{LIB}:C_V", "C8", "1uF X5R 50V", 175, 210,
+      conn={'1': ('label', 'VDDA'), '2': ('pwr', 'GND')}, lcsc="C15849")
+place(f"{LIB}:R_V", "R1", "10k 1% RESET pull-up", 150, 300,
+      conn={'1': ('pwr', '+3V3'), '2': ('label', 'RESET')}, lcsc="C25804")
 
 # pin4 (was BOOT0 back when this was an STM32-based design) is a spare/NC on
 # this header - no confirmed S32K1 equivalent, same as manifold-pcb's own J2.
@@ -967,11 +1053,14 @@ place(f"{LIB}:CONN_SWD", "J2", "SWD Tag-Connect", 110, 320,
 # --- temp sensor input (ADS1118-Q1) ---
 # Real pin table + SPI mode verified against TI's real ADS1118-Q1
 # datasheet (SBAS740B).
-place(f"{LIB}:IC_TempSensorADC", "U5", "ADS1118-Q1 (AEC-Q100 G1)", 280, 250,
+# PROTOTYPE PART: JLCPCB stocks the commercial ADS1118IDGSR (same die, same
+# DGS pinout, -40..125C) but not the -Q1; production should use ADS1118-Q1.
+place(f"{LIB}:IC_TempSensorADC", "U5", "ADS1118IDGSR (proto; ADS1118-Q1 for production)", 280, 250,
       conn={'1': ('label', 'SPI_SCK'), '2': ('label', 'SPI_CS'),
             '10': ('label', 'SPI_SOUT'), '9': ('label', 'SPI_SIN'),
-            '4': ('label', 'TSENSE'), '5': ('pwr', 'GND'),
-            '8': ('pwr', '+3V3'), '3': ('pwr', 'GND')})
+            '4': ('label', 'TSENSE_ADC'), '5': ('label', 'VPULL_ADC'),
+            '8': ('pwr', '+3V3'), '3': ('pwr', 'GND')},
+      lcsc="C55347")
             # AIN0 (pin 4) reads the resistive-divider node below, single-
             # ended vs GND (ADS1118 MUX config, not a pin-level distinction -
             # nothing on the schematic changes for that, it's a firmware
@@ -980,8 +1069,8 @@ place(f"{LIB}:IC_TempSensorADC", "U5", "ADS1118-Q1 (AEC-Q100 G1)", 280, 250,
             # left floating (cheap noise-pickup insurance on an unused
             # analog input, real practice, not strictly required by the
             # part). AIN2/AIN3 were already no_connect and stay that way.
-place(f"{LIB}:C_V", "C13", "100nF VDD decouple (AEC-Q200)", 300, 210,
-      conn={'1': ('pwr', '+3V3'), '2': ('pwr', 'GND')})
+place(f"{LIB}:C_V", "C13", "100nF X7R 50V (U5 VDD)", 300, 210,
+      conn={'1': ('pwr', '+3V3'), '2': ('pwr', 'GND')}, lcsc="C14663")
 # CS pull-up (added 2026-08-12, review finding). U1 drives SPI_CS, but its
 # GPIOs are high-impedance inputs while the MCU is in reset / before firmware
 # configures the pin, so CS floats during every power-up and every debugger
@@ -989,8 +1078,8 @@ place(f"{LIB}:C_V", "C13", "100nF VDD decouple (AEC-Q200)", 300, 210,
 # noise clock in a garbage config-register write. Idle state for this part's
 # CS is HIGH (deasserted), so a pull-up - not a pull-down - is the safe
 # default. 10k matches the nFAULT pull-up (R6) already on this board.
-place(f"{LIB}:R_V", "R11", "10k SPI_CS pull-up (AEC-Q200)", 258, 210,
-      conn={'1': ('pwr', '+3V3'), '2': ('label', 'SPI_CS')})
+place(f"{LIB}:R_V", "R11", "10k 1% SPI_CS pull-up", 258, 210,
+      conn={'1': ('pwr', '+3V3'), '2': ('label', 'SPI_CS')}, lcsc="C25804")
 
 # *** SENSOR REDESIGN (2026-08-12, user request) *** - real automotive
 # resistive temp sending unit (GM-style closed-element NTC, via
@@ -1001,25 +1090,30 @@ place(f"{LIB}:R_V", "R11", "10k SPI_CS pull-up (AEC-Q200)", 258, 210,
 # measurement - the whole thermocouple-specific filter network (R_DIFF
 # pair, common-mode caps, differential cap, open-lead pull-up/pull-down)
 # is GONE, replaced by one reference resistor and one smoothing cap:
-#   +3V3 --- R12 (1.00k) ---+--- TSENSE (-> U5 AIN0)
-#                            |
-#                          C24 (100nF) --- GND
-#                            |
-#                        J4.1 (sensor signal lead)
+#   +3V3 --- R12 (1.00k) ---+--- TSENSE --- R13 (10k) ---+--- TSENSE_ADC (-> U5 AIN0)
+#                            |                             |
+#                        J4.1 (sensor signal lead)       C24 (100nF) --- GND
 #   J4.2 (sensor return lead) --- GND
 # No series resistor between J4 and the divider node (unlike the old
-# thermocouple circuit's R7/R8): one was deliberately left out here -
-# adding one would shift the effective divider ratio by a fraction that
-# ISN'T negligible against this sensor's real low-end resistance (177ohm
-# at 210F), unlike the old thermocouple design where 499ohm was tiny
-# next to typical thermocouple source impedance. Simpler and more
-# accurate to just wire the sensor straight to the divider node.
+# thermocouple circuit's R7/R8): one there would shift the divider ratio
+# by a fraction that ISN'T negligible against this sensor's 177ohm low end.
+# R13 (added 2026-10-02) is a different thing: it sits AFTER the divider
+# node, in series with the ADC's own high-impedance input, so it doesn't
+# touch the ratio (ADS1118 input impedance is MOhm-class - 10k is <0.2%).
+# What it buys: J4 is a wire running into an engine bay. A chafed sender
+# lead touching +12V used to put 12V straight onto AIN0 (abs max VDD+0.3V)
+# and kill the ADC; now R13 limits that fault to ~0.9mA into AIN0's ESD
+# clamp, inside the part's 10mA input-current rating. With C24 moved to
+# the ADC side, R13+C24 is also a real 160Hz anti-alias RC instead of a
+# bare cap on a long cable.
 # R12 = 1.00k is a DELIBERATE choice, not a spec from the sensor: sized
 # to center ADC resolution on the sensor's real 86-210F range (2238ohm
 # down to 177ohm) - the normal engine-running band - rather than the
 # -40F cold-start extreme (100.7kohm), which only needs to be
 # distinguishable as "cold", not finely resolved. At 1.00k, the divider
-# output spans from ~3.26V (86F) down to ~0.50V (210F) - a strong swing
+# output spans from ~2.28V (86F) down to ~0.50V (210F), with -40F at
+# ~3.27V (recomputed 2026-10-02 - this used to say 3.26V at 86F, which is
+# actually the -40F point; the design conclusion was unaffected) - a strong swing
 # across exactly the range that matters, confirmed by hand-checking both
 # endpoints against the ADC's 0-3.3V input range, not just assumed
 # because 1k is a common resistor value. Firmware needs a real
@@ -1035,10 +1129,50 @@ place(f"{LIB}:R_V", "R11", "10k SPI_CS pull-up (AEC-Q200)", 258, 210,
 # extra parts needed for either fault case.
 place(f"{LIB}:CONN_TC", "J4", "DTM06-2S nickel, GM-style resistive temp sender input (sealed)", 230, 260,
       conn={'1': ('label', 'TSENSE'), '2': ('pwr', 'GND')})
-place(f"{LIB}:R_V", "R12", "1.00k pull-up, self-calculated for sensor's 86-210F range (AEC-Q200)", 270, 230,
-      conn={'1': ('pwr', '+3V3'), '2': ('label', 'TSENSE')})
-place(f"{LIB}:C_V", "C24", "100nF TSENSE smoothing (AEC-Q200)", 270, 260,
-      conn={'1': ('label', 'TSENSE'), '2': ('pwr', 'GND')})
+# SENDER SHORT-TO-BATTERY (added 2026-10-04, review finding): R13 protected
+# the ADC, but a chafed sender wire touching +12V still drove current
+# battery -> J4 -> R12 -> +3V3: ~11mA into the 3.3V rail (back-powering the
+# MCU even with the board off) and 123mW in a 100mW 0603 resistor. D2 now
+# blocks that path - R12's top end (VPULL) is fed THROUGH a diode, so a
+# battery-voltage fault just lifts VPULL and stops there. The diode's drop
+# (~0.6V, temperature-dependent) would be a measurement error on its own,
+# so VPULL is MEASURED on U5's AIN1 (through R14/C30, same 10k/100nF as the
+# AIN0 path) and firmware computes the sender ratiometrically:
+#     R_sender = R12 x V(AIN0) / (V(AIN1) - V(AIN0))
+# which also cancels the 3.3V rail's own tolerance - more accurate than the
+# old fixed-3.3V assumption, not less. Both readings stay under ~2.7V, so
+# the ADS1118's +-4.096V range covers them. 1N4148W: 75V continuous
+# reverse rating, well above a 14.4V charging-system short.
+place(f"{LIB}:D_V", "D2", "1N4148W (VPULL back-feed block)", 340, 210,
+      conn={'1': ('label', 'VPULL'), '2': ('pwr', '+3V3')}, lcsc="C81598")
+place(f"{LIB}:R_V", "R12", "1.00k 1% sender pull-up", 270, 230,
+      conn={'1': ('label', 'VPULL'), '2': ('label', 'TSENSE')}, lcsc="C21190")
+place(f"{LIB}:R_V", "R14", "10k 1% VPULL sense", 355, 210,
+      conn={'1': ('label', 'VPULL'), '2': ('label', 'VPULL_ADC')}, lcsc="C25804")
+place(f"{LIB}:C_V", "C30", "100nF X7R 50V VPULL sense filter", 370, 210,
+      conn={'1': ('label', 'VPULL_ADC'), '2': ('pwr', 'GND')}, lcsc="C14663")
+
+# HOME / LIMIT SWITCH (added 2026-10-04, review finding): the actuator's
+# position needs a physical reference - step counts don't survive a reset,
+# a jam, a power loss or back-driving. J7 takes a normally-open switch to
+# GND at one end of travel (same KK-254 + sealed DTM06 pigtail scheme as
+# J4). R15 pulls it up; R16 (47k) + C31 (100nF) debounce it (4.7ms) and
+# limit a switch-wire-to-battery fault to ~0.2mA into U1's pin (or ~1.6mA
+# at an 80V load dump) instead of an unlimited clamp current. R15's fault
+# current into +3V3 is ~1.1mA at 14.4V - small next to the board's own
+# load, unlike R12's 11mA, so it needs no blocking diode.
+place(f"{LIB}:CONN_TC", "J7", "DTM06-2S nickel, home/limit switch input (sealed)", 360, 260,
+      conn={'1': ('label', 'HOME_SW_RAW'), '2': ('pwr', 'GND')})
+place(f"{LIB}:R_V", "R15", "10k 1% HOME_SW pull-up", 385, 240,
+      conn={'1': ('pwr', '+3V3'), '2': ('label', 'HOME_SW_RAW')}, lcsc="C25804")
+place(f"{LIB}:R_V", "R16", "47k 1% HOME_SW series", 400, 260,
+      conn={'1': ('label', 'HOME_SW_RAW'), '2': ('label', 'HOME_SW')}, lcsc="C25819")
+place(f"{LIB}:C_V", "C31", "100nF X7R 50V HOME_SW debounce", 415, 280,
+      conn={'1': ('label', 'HOME_SW'), '2': ('pwr', 'GND')}, lcsc="C14663")
+place(f"{LIB}:R_V", "R13", "10k 1% ADC input protection", 250, 295,
+      conn={'1': ('label', 'TSENSE'), '2': ('label', 'TSENSE_ADC')}, lcsc="C25804")
+place(f"{LIB}:C_V", "C24", "100nF X7R 50V ADC filter", 270, 260,
+      conn={'1': ('label', 'TSENSE_ADC'), '2': ('pwr', 'GND')}, lcsc="C14663")
 
 # --- stepper driver (DRV8434A-Q1) ---
 # Real pin table + application-circuit values verified against TI's real
@@ -1064,29 +1198,45 @@ place(f"{LIB}:C_V", "C24", "100nF TSENSE smoothing (AEC-Q200)", 270, 260,
 #     weakest real part in the chain, which is the motor.
 #     Recompute if the motor ever changes: R5 = R4 x (IFS x 1.32) /
 #     (3.3 - IFS x 1.32).
-#   - M0/M1/STL_MODE tied low (full-step, default stall-detect mode) as a
-#     simple placeholder default - the real per-pin truth table for these
-#     wasn't part of this session's datasheet research; confirm against
-#     TI's actual mode-select table before fab if microstepping or a
-#     specific stall-detect behavior is actually wanted.
-#   - STL_REP left NC (stall-report feature unused this pass).
+#   - Step mode (RESOLVED 2026-10-02 against SLOSEC6 Table 6-2): M0 = M1 =
+#     logic 1 -> 1/8 microstep. Both tied to DVDD, which is TI's own stated
+#     method for a permanently-high mode pin (Section 6.3.7: DVDD's
+#     regulator shuts off in sleep, so no current flows through the ~200k
+#     input pulldowns then). Was M0 = M1 = 0 -> full step at 100% current:
+#     legal, but the roughest, most resonant, loudest mode the chip has,
+#     for an actuator that moves slowly and wants smooth, quiet motion.
+#     1/8 needs 8 STEP pulses per 1.8deg full step - firmware sets the rate.
+#   - Stall detection (REVISED 2026-10-04): STL_MODE and STL_REP both go to
+#     the MCU (U1 pins 24/39), with STL_REP's required pull-up (R17). The
+#     2026-10-02 pass had grounded STL_REP to silence stall reporting and
+#     left end stops to step counting - but step counts are meaningless
+#     after a reset, jam or power loss, so position needs a real physical
+#     reference. That's now J7's home/limit switch (primary), with stall
+#     detection as the jam detector and homing backup. STL_MODE is quad-
+#     level: MCU drives 0 (torque count) or 1 (stall threshold, 2.7V min -
+#     a 3.3V GPIO clears it), or floats it (Hi-Z = learn). During MCU reset
+#     the GPIO floats -> learn mode, harmless because nSLEEP's internal
+#     pulldown holds the driver asleep until firmware runs. Firmware must
+#     NOT trust nFAULT alone: read STL_REP to tell a stall from a real fault.
 #   - TRQ_CNT/STL_TH's 1nF cap (C23) is required by the datasheet
 #     regardless of which mode is selected.
-place(f"{LIB}:IC_StepperDriver", "U6", "DRV8434A-Q1 (AEC-Q100)", 480, 260,
-      # The 7 GND-family ties below (PGNDx2/GND/EP/M0/M1/STL_MODE, all on
-      # the 'B' side 2.54mm apart) each get a DIFFERENT stub length -
-      # purely for label legibility (their "GND" text otherwise renders as
-      # an unreadable overlapping smear, confirmed by inspecting a
-      # rendered export), not a connectivity requirement (T/B-side 'pwr'
-      # placement has no riser, so same-length stubs would still be
-      # electrically correct, just visually crowded).
+# PROTOTYPE PART: JLCPCB stocks DRV8434ARGER (commercial grade, same RGE
+# package and pinout) but not the -Q1; production should use DRV8434A-Q1.
+place(f"{LIB}:IC_StepperDriver", "U6", "DRV8434ARGER (proto; DRV8434A-Q1 for production)", 480, 260,
+      # The GND-family ties below (PGNDx2/GND/EP/STL_MODE/STL_REP, on the
+      # 'B' side 2.54mm apart) each get a DIFFERENT stub length - purely for
+      # label legibility (their "GND" text otherwise renders as an
+      # unreadable overlapping smear, confirmed by inspecting a rendered
+      # export), not a connectivity requirement.
       conn={'20': ('pwr', '+3V3', 10.16),
             '1': ('label', 'VIN_PROT'), '8': ('label', 'VIN_PROT'),
             '2': ('pwr', 'GND', 2.54), '7': ('pwr', 'GND', 6.35),
             '9': ('pwr', 'GND', 10.16), '25': ('pwr', 'GND', 13.97),
-            '13': ('pwr', 'GND', 17.78), '17': ('pwr', 'GND', 21.59),
-            '16': ('pwr', 'GND', 25.4),
-            '14': ('nc',)})
+            '13': ('label', 'DVDD', 17.78), '17': ('label', 'DVDD', 21.59),
+            # 16 (STL_MODE) and 14 (STL_REP) fall through to labels named
+            # after the pin, matching U1's pins 24/39.
+            },
+      lcsc="C2866434")
             # STEP/DIR/nSLEEP/nFAULT (matching U1's own net names),
             # AOUT1/AOUT2/BOUT1/BOUT2 (matching J5 below), VREF (matching
             # R4/R5's divider node), VCP/CPH/CPL/DVDD (matching the charge-
@@ -1097,26 +1247,33 @@ place(f"{LIB}:CONN_STEPPER", "J5", "DTM06-4S nickel, NEMA14 stepper output (seal
       conn={'1': ('label', 'AOUT1'), '2': ('label', 'AOUT2'),
             '3': ('label', 'BOUT2'), '4': ('label', 'BOUT1')})
 
-place(f"{LIB}:C_V", "C17", "10nF VM decouple (AEC-Q200)", 460, 210,
-      conn={'1': ('label', 'VIN_PROT'), '2': ('pwr', 'GND')})
-place(f"{LIB}:C_V", "C18", "10nF VM decouple (AEC-Q200)", 480, 210,
-      conn={'1': ('label', 'VIN_PROT'), '2': ('pwr', 'GND')})
-place(f"{LIB}:C_V", "C19", "10uF VM bulk (self-selected, not TI-specified - AEC-Q200)", 500, 210,
-      conn={'1': ('label', 'VIN_PROT'), '2': ('pwr', 'GND')})
-place(f"{LIB}:C_V", "C20", "22nF charge pump CPH-CPL (AEC-Q200)", 430, 230,
-      conn={'1': ('label', 'CPH'), '2': ('label', 'CPL')})
-place(f"{LIB}:C_V", "C21", "220nF charge pump VCP-VM (AEC-Q200)", 430, 255,
-      conn={'1': ('label', 'VCP'), '2': ('label', 'VIN_PROT')})
-place(f"{LIB}:C_V", "C22", "470nF DVDD bypass (AEC-Q200)", 430, 280,
-      conn={'1': ('label', 'DVDD'), '2': ('pwr', 'GND')})
-place(f"{LIB}:C_V", "C23", "1nF TRQ_CNT/STL_TH (AEC-Q200)", 500, 320,
-      conn={'1': ('label', 'TRQ_CNT_STL_TH'), '2': ('pwr', 'GND')})
-place(f"{LIB}:R_V", "R4", "1.00k VREF divider upper (self-calculated - AEC-Q200)", 540, 220,
-      conn={'1': ('pwr', '+3V3'), '2': ('label', 'VREF')})
-place(f"{LIB}:R_V", "R5", "1.50k VREF divider lower (self-calculated, sets IFS=1.5A - AEC-Q200)", 540, 240,
-      conn={'1': ('label', 'VREF'), '2': ('pwr', 'GND')})
-place(f"{LIB}:R_V", "R6", "10k nFAULT pull-up (AEC-Q200)", 500, 290,
-      conn={'1': ('pwr', '+3V3'), '2': ('label', 'nFAULT')})
+# Voltage ratings are now explicit (2026-10-02): every cap that touches
+# VIN_PROT is rated 50V, since D1 lets that rail reach ~30-39V in a
+# transient. C19 was a value-only "10uF" that JLCPCB matched to a 10V 0603
+# part - on a 12-14V rail, that's a cap that fails on first power-up.
+place(f"{LIB}:C_V", "C17", "10nF X7R 50V (U6 VM pin 1)", 460, 210,
+      conn={'1': ('label', 'VIN_PROT'), '2': ('pwr', 'GND')}, lcsc="C57112")
+place(f"{LIB}:C_V", "C18", "10nF X7R 50V (U6 VM pin 8)", 480, 210,
+      conn={'1': ('label', 'VIN_PROT'), '2': ('pwr', 'GND')}, lcsc="C57112")
+place(f"{LIB}:C_V", "C19", "10uF X7R 50V 1210 (U6 VM bulk)", 500, 210,
+      conn={'1': ('label', 'VIN_PROT'), '2': ('pwr', 'GND')},
+      footprint="Capacitor_SMD:C_1210_3225Metric", lcsc="C138687")
+place(f"{LIB}:C_V", "C20", "22nF X7R 50V (CPH-CPL)", 430, 230,
+      conn={'1': ('label', 'CPH'), '2': ('label', 'CPL')}, lcsc="C21122")
+place(f"{LIB}:C_V", "C21", "220nF X7R 25V (VCP-VM)", 430, 255,
+      conn={'1': ('label', 'VCP'), '2': ('label', 'VIN_PROT')}, lcsc="C21120")
+place(f"{LIB}:C_V", "C22", "470nF X7R 25V (DVDD)", 430, 280,
+      conn={'1': ('label', 'DVDD'), '2': ('pwr', 'GND')}, lcsc="C1623")
+place(f"{LIB}:C_V", "C23", "1nF X7R 50V (TRQ_CNT/STL_TH)", 500, 320,
+      conn={'1': ('label', 'TRQ_CNT_STL_TH'), '2': ('pwr', 'GND')}, lcsc="C1588")
+place(f"{LIB}:R_V", "R4", "1.00k 1% VREF upper", 540, 220,
+      conn={'1': ('pwr', '+3V3'), '2': ('label', 'VREF')}, lcsc="C21190")
+place(f"{LIB}:R_V", "R5", "1.50k 1% VREF lower (IFS=1.5A)", 540, 240,
+      conn={'1': ('label', 'VREF'), '2': ('pwr', 'GND')}, lcsc="C22843")
+place(f"{LIB}:R_V", "R6", "10k 1% nFAULT pull-up", 500, 290,
+      conn={'1': ('pwr', '+3V3'), '2': ('label', 'nFAULT')}, lcsc="C25804")
+place(f"{LIB}:R_V", "R17", "10k 1% STL_REP pull-up", 520, 290,
+      conn={'1': ('pwr', '+3V3'), '2': ('label', 'STL_REP')}, lcsc="C25804")
 
 NOTE_LINES = [
     "NOTES:",
@@ -1134,9 +1291,9 @@ NOTE_LINES = [
     "   on all three now - J4 downgraded from gold once the sensor stopped being a raw",
     "   mV thermocouple signal) crimps on the FREE end of each pigtail - DTM06 is a",
     "   wire-to-wire part with no 2-4 position PCB header at all.",
-    "5. Value fields tag automotive qualification: Q100 G1 = AEC-Q100 Grade 1 (ICs) -",
-    "   Q101 = AEC-Q101 (discretes) - Q200 = AEC-Q200 (passives). J4/J5/fuse/connectors",
-    "   use other standards or are placeholders, not AEC-Qxxx qualified yet.",
+    "5. Every assembled part carries an LCSC field = the exact part JLCPCB places, with",
+    "   voltage ratings in the Value. U5/U6 are commercial-grade PROTOTYPE parts",
+    "   (JLCPCB doesn't stock the -Q1s); U1 (S32K144) is not stocked - hand-solder.",
     "6. Footprints: all RESOLVED, none are placeholders. U5 uses a hand-built VSSOP-10",
     "   (no EP) from TI's own DGS0010A drawing; U6 uses RGE0024N with the real",
     "   EP 2.45x2.45mm (NOT the bundled RGE0024C/H, neither of which was TI's number",
@@ -1146,8 +1303,8 @@ NOTE_LINES = [
     "   values, not TI-specified - see U6's own registration comment for the math.",
     "   R4=1.00k/R5=1.50k sets IFS=1.50A, matched to the real chosen motor",
     "   (StepperOnline 14C19S1504GF5-025RS, 1.5A/phase) - not the chip's 2.5A max.",
-    "8. M0/M1/STL_MODE tied low as a simple placeholder default (full-step, default",
-    "   stall mode) - confirm against DRV8434A-Q1's real mode-select table before fab.",
+    "8. U6 straps (SLOSEC6 Table 6-2): M0=M1=DVDD -> 1/8 microstep. STL_MODE/STL_REP go",
+    "   to U1 (stall learn/detect under firmware control); J7 = home/limit switch.",
     "9. kicad-cli sch erc is clean except 4 EXPECTED findings, the same tool-limitation",
     "   pattern manifold-pcb's own schematic has: VDDA/U2-VIN/+5V show 'not driven'",
     "   because ERC can't trace power through the ferrite/FET/diode between them and",

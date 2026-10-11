@@ -73,11 +73,16 @@ Contact's MKDS datasheet).
   wire-to-wire-only part family with no PCB-mount variant in this pin-count
   range, confirmed directly against TE's own product data before this
   architecture was finalized.
-- **Board**: 67.7 x 48.9mm, 4-layer (F.Cu/GND plane/+3V3 plane/B.Cu),
-  rounded corners, 4 corner mounting holes (M3).
+- **Board**: 6-layer (F.Cu / GND plane / signal / signal / +3V3 plane / B.Cu),
+  rounded corners, 4 corner mounting holes (M3). Each IC is placed as a
+  cluster with its own decoupling/boot/charge-pump/crystal parts at its
+  pins (`CLUSTERS` in `build_pcb.py`), not scattered by the area packer.
 
-Full real BOM (30 line items, 44 placements) is in
-[`Thermo_pinout.html`](Thermo_pinout.html).
+Every assembled part carries an `LCSC` field in the schematic - the exact
+part JLCPCB places, with its voltage/current rating in the Value - and
+`export_fab.py` builds the JLCPCB BOM/CPL from those fields. The BOM in
+[`Thermo_pinout.html`](Thermo_pinout.html) predates the 2026-10-02 review
+below and is out of date.
 
 ## Regenerating the board
 
@@ -86,6 +91,7 @@ python build_schematic.py   # writes Thermo.kicad_sch (+ Thermo.kicad_sym, sym-l
 python build_pcb.py         # writes Thermo.kicad_pcb, unrouted
 python route_board.py       # routes it with FreeRouting, pours GND/+3V3 zones
 python run_drc.py           # real kicad-cli DRC, human-readable report
+python export_fab.py        # Thermo_gerbers.zip + fab_output/Thermo-JLC-BOM.csv / -CPL.csv
 ```
 
 Or run the whole pipeline in order with [`build.py`](build.py):
@@ -113,16 +119,63 @@ a generic third-party tool, not project source).
 
 - **1 net needs manual routing** - `route_board.py`'s output names exactly
   which one on the run that produced the current `Thermo.kicad_pcb`.
-- **Footprint dimensional flags, not yet independently re-verified**:
-  the RGE0024N exposed-pad geometry was derived by interpolating between
-  two *different* bundled candidate footprints (see `build_u6_footprint.py`'s
-  own docstring for exactly what's confirmed vs. interpolated) rather than
-  a clean vector read of TI's real land-pattern drawing - worth a second
-  check before finalizing a fab order.
-- **Mode-select pins tied to placeholder defaults**: DRV8434A-Q1's M0/M1/
-  STL_MODE are tied low (full-step, default stall-detect) as a simple
-  starting point - confirm against the real mode-select table before fab
-  if a specific microstepping resolution or stall-detect behavior matters.
+- **Prototype-grade parts**: JLCPCB doesn't stock the -Q1 versions of the
+  ADS1118 or DRV8434A, so the prototype uses the commercial versions (same
+  die, pinout, package). Production should use the -Q1s.
+- **No firmware yet**: temperature conversion (ratiometric, see below),
+  homing against J7's switch, stall-threshold learning, sensor-fault
+  handling, brownout recovery and holding-current strategy are all
+  unwritten and untested. The board can't replace the wax actuator until
+  homing and recovery are proven on the bench.
+- **Thermal budget unmeasured**: driver/motor/enclosure temperature at the
+  1.5A current limit, and whether the lead screw holds position with the
+  driver asleep (no holding current), need bench testing.
+- **Order options**: choose "Via Covering: Epoxy Filled & Capped" (the 9
+  thermal vias under U6 are in-pad) and "Confirm Parts Placement: Yes".
+- **U1 (S32K144) isn't stocked at JLCPCB**: hand-solder it (LQFP-64,
+  0.5mm pitch) or consign it. Order assembly with "Confirm Parts
+  Placement: Yes" - no per-package rotation corrections are applied to
+  the CPL.
+
+### Fixed in the 2026-10-02 pre-fab review
+
+Every IC's pins and support parts were re-checked against the real TI
+datasheets. Real bugs found and fixed:
+- **Crystal shorted**: Y1 had OSC_IN on both crystal terminals (a 3225
+  crystal is pins 1-3 diagonal, 2/4 are the lid). It could never have
+  oscillated.
+- **Capacitor voltage ratings**: values had no ratings, so JLCPCB matched a
+  10V cap onto the 12V rail. All parts now carry explicit LCSC numbers.
+- **Buck power stage**: L1 was matched to a 150mA signal inductor; now a
+  2.2uH/6A AEC-Q200 part, with TI's specified 2x22uF output and 10uF + 2x
+  100nF input caps for the 1.4MHz variant.
+- **TVS clamp too high**: SMCJ33A clamped up to 53V against the buck's 38V
+  abs max; now SMCJ24A.
+- **DRV8434A straps**: now 1/8 microstep (M0=M1=DVDD) and STL_REP grounded
+  (TI's way to disable stall reporting; it was floating, which isn't
+  allowed). Footprint is now TI's exact land pattern - nothing interpolated.
+- **ADC input**: 10k series resistor added so a sender wire shorted to 12V
+  can't destroy the ADS1118.
+- **Placement**: decoupling/boot/charge-pump caps had landed 10-56mm from
+  their ICs; now 2-7mm.
+
+### Fixed in the 2026-10-04 follow-up review
+
+- **Real surge margin**: buck is now the 60V LMR36015AQRNXRQ1 (genuine
+  AEC-Q100, same footprint), so the weakest part on the 12V rail is the
+  stepper driver at 50V abs max - above SMCJ24A's 38.9V max clamp. TVS is
+  now the AEC-Q101 SMCJ24AQ-13-F.
+- **Sender short-to-battery**: D2 blocks the R12 back-feed path into
+  +3V3; U5's AIN1 measures the pull-up node, and firmware computes
+  R_sender = 1k x V(AIN0) / (V(AIN1) - V(AIN0)) (ratiometric).
+- **Position recovery**: J7 home/limit switch input (U1 pin 23), and the
+  driver's STL_MODE/STL_REP now go to U1 (pins 24/39) for stall learning
+  and jam detection.
+- **Solid planes**: 6-layer stackup; the router may no longer put traces on
+  the GND (In1) or +3V3 (In4) planes.
+- **Release gates**: `route_board.py` and `run_drc.py` exit non-zero on an
+  incomplete or failing board, `build.py` stops at the first failure, and
+  `export_fab.py` refuses to write order files unless DRC passes.
 - **Firmware scope**: the ADS1118-Q1 reads a raw resistive-divider voltage;
   firmware needs a real NTC resistance-to-temperature lookup/interpolation
   against the sensor's published curve (see `build_schematic.py`'s J4/U5

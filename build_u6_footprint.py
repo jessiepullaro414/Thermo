@@ -16,7 +16,16 @@ in EP size and its paste-subdivision. This part's real suffix is "N", not
 "C" or "H", with EP=2.45mm - not a guess, TI's own drawing states it
 directly and unambiguously.
 
-Scope of what's DIRECTLY verified vs. interpolated, stated honestly:
+*** RESOLVED 2026-10-02 ***: every dimension below now comes straight from
+TI's own "EXAMPLE BOARD LAYOUT" and "EXAMPLE STENCIL DESIGN" pages for
+RGE0024N (4224736/A, SLOSEC6 pages 41-42, read from the real PDF's text
+layer, not OCR): 24X pads 0.6 x 0.25mm, opposite pad rows 3.8mm apart
+center-to-center (so pad centers 1.9mm from body center), EP land 2.45 x
+2.45mm, and EP paste as 4 X 1.08mm squares on a 0.64mm offset (78%
+coverage). Nothing is reused from RGE0024C or interpolated any more - the
+historical note below is kept for context only.
+
+Scope of what's DIRECTLY verified vs. interpolated (HISTORICAL, pre-fix):
   - EP size (2.45 x 2.45mm): direct from TI's real package drawing, high
     confidence.
   - Perimeter pad geometry (position/size for pins 1-24): this build
@@ -56,22 +65,18 @@ OUT_FILE = os.path.join(OUT_DIR, f"{FP_NAME}.kicad_mod")
 
 EP_SIZE = 2.45
 
-# Perimeter pads: unchanged from the bundled RGE0024C footprint (see
-# docstring - this geometry doesn't vary between C/H suffix variants).
-PERIM_OFFSET = 1.9375   # pad center distance from body center, long axis
-PERIM_LEN = 0.875        # pad length (radial direction)
+# Perimeter pads: TI land pattern example, 4224736/A - "24X (0.6)",
+# "24X (0.25)", "2X (3.8)" row-to-row center spacing.
+PERIM_OFFSET = 3.8 / 2   # pad center distance from body center
+PERIM_LEN = 0.6          # pad length (radial direction)
 PERIM_WID = 0.25         # pad width (tangential direction)
 PERIM_PITCH = 0.5
 
-# EP paste sub-pads: linearly interpolated between the real C (EP=2.1) and
-# H (EP=2.7) bundled values, evaluated at this part's real EP=2.45.
-def _lerp(v_c, v_h):
-    frac = (EP_SIZE - 2.1) / (2.7 - 2.1)
-    return v_c + frac * (v_h - v_c)
-
-PASTE_OFFSET = _lerp(0.525, 0.675)
-PASTE_SIZE = _lerp(0.85, 1.09)
-PASTE_RRATIO = _lerp(0.25, 0.229358)
+# EP paste: TI stencil example, 4224736/A - "4X (1.08)" squares, "2X (0.64)"
+# center offset from the EP center, 78% printed coverage.
+PASTE_OFFSET = 0.64
+PASTE_SIZE = 1.08
+PASTE_RRATIO = 0.05 / 1.08   # TI's "(R0.05) TYP" corner radius
 
 # Body/courtyard/pin-1 marker: identical between C and H (not EP-dependent
 # at all), transcribed directly from the bundled RGE0024C footprint.

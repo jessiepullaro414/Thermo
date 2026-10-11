@@ -11,7 +11,7 @@ Four steps, each independently verifiable:
      routed .ses session file.
   3. Import that .ses back into the board with KiCad's own
      pcbnew.ImportSpecctraSES and save.
-  4. Add GND (In1.Cu) and +3V3 (In2.Cu) zone pours and fill them - done
+  4. Add GND (In1.Cu) and +3V3 (In4.Cu) zone pours and fill them - done
      AFTER routing, not before, so they're purely additive copper on an
      already-100%-connected-by-traces board rather than something any net's
      connectivity actually depends on (see add_and_fill_zones' own comment
@@ -62,6 +62,7 @@ JAVA_CANDIDATES = [
 # needs more time" situation, a real deadlock specific to that scenario).
 # If a re-route is ever needed, regenerate from build_pcb.py first.
 MAX_PASSES = 150
+FREEROUTING_TIMEOUT_S = 600   # per attempt - see run_freerouting()
 OPTIMIZATION_IMPROVEMENT_THRESHOLD = 0
 
 
@@ -112,8 +113,20 @@ def run_freerouting(quiet=False):
            "-mp", str(MAX_PASSES), "-oit", str(OPTIMIZATION_IMPROVEMENT_THRESHOLD),
            "--gui.enabled=false"]
     if not quiet:
-        print("Running:", " ".join(cmd))
-    result = subprocess.run(cmd, capture_output=True, text=True)
+        print("Running:", " ".join(cmd), flush=True)
+    # Per-attempt time limit (added 2026-10-03): with no limit, one attempt
+    # that wandered into a long optimization tail (or the known hang) ate a
+    # whole hour-long run before the retry loop ever got a second chance.
+    # A timed-out attempt is just an unsuccessful attempt - the next one is
+    # a fresh randomized start, which is what actually converges.
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True,
+                                timeout=FREEROUTING_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        print(f"FreeRouting attempt timed out after {FREEROUTING_TIMEOUT_S}s", flush=True)
+        if os.path.isfile(SES):
+            os.remove(SES)
+        return None
     # FreeRouting logs to stdout even on success - keep the tail, it's where
     # the final pass/route-completion summary shows up.
     tail = result.stdout.strip().splitlines()[-40:]
@@ -152,7 +165,7 @@ def route_until_clean():
     for attempt in range(1, MAX_ROUTE_ATTEMPTS + 1):
         unrouted = run_freerouting(quiet=(attempt > 1))
         print(f"route attempt {attempt}/{MAX_ROUTE_ATTEMPTS}: "
-              f"{unrouted if unrouted is not None else '?'} unrouted")
+              f"{unrouted if unrouted is not None else '?'} unrouted", flush=True)
         if unrouted == 0:
             return 0
         if unrouted is not None and (best_unrouted is None or unrouted < best_unrouted):
@@ -222,15 +235,237 @@ def add_and_fill_zones():
     # sidesteps it entirely: the second cycle loads the file the first
     # cycle already saved (with its zone intact) and adds/fills only the
     # new one.
-    for net_name, layer_name in [("GND", "In1_Cu"), ("+3V3", "In2_Cu")]:
-        run_kicad_python(f"Add + fill {net_name} zone ({layer_name})", f'''
+    # *** REVISED 2026-10-04 (6-layer, solid planes) ***: the outlines are
+    # now added BEFORE routing again (add_plane_outlines below), and this
+    # step only FILLS them. Both failure modes above came from the old
+    # 4-layer board, where the "plane" layers also carried signals: (1) is
+    # moot now that In1/In4 are dedicated planes the router can't use for
+    # signals anyway, and (2) happened because other copper on the plane
+    # layer carved the fill away from pads - with nothing but via antipads on
+    # In1/In4, the fill reaches every via. And DRC (the release gate) checks
+    # every plane connection either way. The payoff: with the planes declared
+    # in the DSN, every GND/+3V3 pin just drops a via to its plane instead of
+    # FreeRouting threading the two biggest nets on the board as traces -
+    # which is what left the last few connections unroutable.
+    for net_name, layer_name in PLANES:
+        run_kicad_python(f"Fill {net_name} zone ({layer_name})", f'''
 import pcbnew
 board = pcbnew.LoadBoard({PCB!r})
+zones = [z for z in board.Zones()
+         if z.GetNetname() == {net_name!r} and z.GetLayer() == pcbnew.{layer_name}]
+if len(zones) != 1:
+    raise SystemExit(f"expected 1 {net_name} zone on {layer_name}, found {{len(zones)}}")
+pcbnew.ZONE_FILLER(board).Fill(zones)
+board.Save({PCB!r})
+print("Filled", {net_name!r}, "zone on", {layer_name!r})
+''')
+
+
+PLANES = [("GND", "In1_Cu"), ("+3V3", "In4_Cu")]
+
+# ---------------------------------------------------------------------------
+# Plane fanout (added 2026-10-05, user decision)
+# ---------------------------------------------------------------------------
+# With the planes declared in the DSN, FreeRouting KNOWS a GND/+3V3 pad is
+# unconnected until something reaches the plane - but it won't drop that via
+# itself: the first planes-declared run left 45 of them hanging. Without the
+# planes declared it routes GND/+3V3 as ordinary traces instead, and those
+# two nets (63 pins between them) are the congestion that left the last 2-4
+# signal connections unroutable on every attempt. So do what a human layout
+# engineer does first: give every SMD pad on a plane net its own short stub
+# + via straight down to the plane, BEFORE routing. FreeRouting then sees
+# those nets as complete and spends all four signal layers on signals.
+#
+# Placement is a plain search, checked against every other-net pad, via and
+# track (axis-aligned bounding boxes - conservative for rotated pads): try
+# the outward direction (away from the part's center) first, nearest
+# distance and smallest sideways offset first. A pad that finds no legal
+# spot is reported, not forced - the DRC release gate then flags it.
+FANOUT_SCRIPT = r'''
+import math
+import pcbnew
+
+PCB = __PCB__
+PLANE_NETS = ("GND", "+3V3")
+VIA_D, VIA_DRILL, STUB_W = 0.6, 0.3, 0.25
+CLR = 0.22           # copper clearance, a little over the board's 0.2mm rule
+EDGE_CLR = 0.6       # via-to-board-edge
+MM, NM = pcbnew.ToMM, pcbnew.FromMM
+
+board = pcbnew.LoadBoard(PCB)
+eb = board.GetBoardEdgesBoundingBox()
+edge = (MM(eb.GetLeft()), MM(eb.GetTop()), MM(eb.GetRight()), MM(eb.GetBottom()))
+
+def rect_of(item):
+    bb = item.GetBoundingBox()
+    return (MM(bb.GetLeft()), MM(bb.GetTop()), MM(bb.GetRight()), MM(bb.GetBottom()))
+
+def pt_rect(px, py, r):
+    dx = max(r[0] - px, 0.0, px - r[2])
+    dy = max(r[1] - py, 0.0, py - r[3])
+    return math.hypot(dx, dy)
+
+# Obstacles: (rect, netcode, is_through) - SMD pads only block their own layer,
+# but every part here is top-side, so treating all copper as one plane of
+# obstacles is conservative and simple.
+obstacles = []
+for fp in board.GetFootprints():
+    for pad in fp.Pads():
+        obstacles.append((rect_of(pad), pad.GetNetCode()))
+for t in board.GetTracks():
+    obstacles.append((rect_of(t), t.GetNetCode()))
+
+new_vias = []    # (x, y, netcode)
+new_stubs = []   # (x1, y1, x2, y2, netcode)
+
+def via_ok(x, y, net):
+    r = VIA_D / 2
+    if (x - r < edge[0] + EDGE_CLR or x + r > edge[2] - EDGE_CLR or
+            y - r < edge[1] + EDGE_CLR or y + r > edge[3] - EDGE_CLR):
+        return False
+    for rect, n in obstacles:
+        if n != net and pt_rect(x, y, rect) < r + CLR:
+            return False
+    for vx, vy, n in new_vias:
+        need = (VIA_D + CLR) if n != net else VIA_D + 0.1
+        if math.hypot(x - vx, y - vy) < need:
+            return False
+    for x1, y1, x2, y2, n in new_stubs:
+        if n != net and seg_pt(x1, y1, x2, y2, x, y) < r + STUB_W / 2 + CLR:
+            return False
+    return True
+
+def seg_pt(x1, y1, x2, y2, px, py):
+    dx, dy = x2 - x1, y2 - y1
+    L = dx * dx + dy * dy
+    t = 0.0 if L == 0 else max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / L))
+    return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
+
+def stub_ok(x1, y1, x2, y2, net, own_rect):
+    L = math.hypot(x2 - x1, y2 - y1)
+    steps = max(2, int(L / 0.05))
+    for i in range(steps + 1):
+        px = x1 + (x2 - x1) * i / steps
+        py = y1 + (y2 - y1) * i / steps
+        # Where the stub still lies on top of its own pad it IS the pad - that
+        # copper already sits at the footprint's own pin-to-pin spacing, so
+        # only the part of the stub outside the pad is new copper to check.
+        if pt_rect(px, py, own_rect) == 0:
+            continue
+        for rect, n in obstacles:
+            if n != net and pt_rect(px, py, rect) < STUB_W / 2 + CLR:
+                return False
+        for vx, vy, n in new_vias:
+            if n != net and math.hypot(px - vx, py - vy) < VIA_D / 2 + STUB_W / 2 + CLR:
+                return False
+    return True
+
+placed, failed, skipped, shared = 0, [], 0, 0
+for fp in board.GetFootprints():
+    fx, fy = MM(fp.GetPosition().x), MM(fp.GetPosition().y)
+    ref = fp.GetReference()
+    for pad in fp.Pads():
+        net = pad.GetNetname()
+        if net not in PLANE_NETS or pad.HasHole():
+            continue      # through-hole pads reach the plane on their own
+        netcode = pad.GetNetCode()
+        r = rect_of(pad)
+        cx, cy = (r[0] + r[2]) / 2, (r[1] + r[3]) / 2
+        # already has a same-net via inside it (U6's exposed pad)?
+        if any(n == netcode and pt_rect(MM(t.GetPosition().x), MM(t.GetPosition().y), r) == 0
+               for t in board.GetTracks() if t.GetClass() == "PCB_VIA" for n in [t.GetNetCode()]):
+            skipped += 1
+            continue
+        vx0, vy0 = cx - fx, cy - fy
+        dirs = []
+        if abs(vx0) >= abs(vy0) and vx0 != 0:
+            dirs.append((math.copysign(1, vx0), 0.0))
+        if vy0 != 0:
+            dirs.append((0.0, math.copysign(1, vy0)))
+        if abs(vx0) < abs(vy0) and vx0 != 0:
+            dirs.append((math.copysign(1, vx0), 0.0))
+        for d in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)]:
+            if d not in dirs:
+                dirs.append(d)
+        best = None
+        for di, (ux, uy) in enumerate(dirs):
+            half = (r[2] - r[0]) / 2 if ux else (r[3] - r[1]) / 2
+            for k in range(0, 30):
+                dist = half + VIA_D / 2 + CLR + k * 0.15
+                for lat in (0.0, 0.4, -0.4, 0.8, -0.8, 1.2, -1.2):
+                    x = cx + ux * dist + (-uy) * lat
+                    y = cy + uy * dist + ux * lat
+                    cost = dist + abs(lat) + di * 2.0
+                    if best is not None and cost >= best[0]:
+                        continue
+                    if via_ok(x, y, netcode) and stub_ok(cx, cy, x, y, netcode, r):
+                        best = (cost, x, y)
+        share = False
+        if best is None:
+            # Fallback: no room for a NEW via (mid-row pin, or a decoupling cap
+            # parked right outside the row by design) - share the nearest
+            # same-net via already placed, if a clean stub reaches it.
+            for vx, vy, n in sorted(new_vias, key=lambda v: math.hypot(v[0] - cx, v[1] - cy)):
+                if n == netcode and math.hypot(vx - cx, vy - cy) <= 2.5 and                         stub_ok(cx, cy, vx, vy, netcode, r):
+                    best, share = (0.0, vx, vy), True
+                    break
+        if best is None:
+            failed.append(f"{ref}.{pad.GetNumber()}({net})")
+            continue
+        _, x, y = best
+        layer = pcbnew.F_Cu if pad.IsOnLayer(pcbnew.F_Cu) else pcbnew.B_Cu
+        trk = pcbnew.PCB_TRACK(board)
+        trk.SetStart(pcbnew.VECTOR2I(NM(cx), NM(cy)))
+        trk.SetEnd(pcbnew.VECTOR2I(NM(x), NM(y)))
+        trk.SetWidth(NM(STUB_W))
+        trk.SetLayer(layer)
+        trk.SetNetCode(netcode)
+        board.Add(trk)
+        new_stubs.append((cx, cy, x, y, netcode))
+        if share:
+            shared += 1
+            continue
+        via = pcbnew.PCB_VIA(board)
+        via.SetPosition(pcbnew.VECTOR2I(NM(x), NM(y)))
+        via.SetViaType(pcbnew.VIATYPE_THROUGH)
+        via.SetLayerPair(pcbnew.F_Cu, pcbnew.B_Cu)
+        try:
+            via.SetWidth(NM(VIA_D))
+        except TypeError:
+            via.SetWidth(pcbnew.F_Cu, NM(VIA_D))
+        via.SetDrill(NM(VIA_DRILL))
+        via.SetNetCode(netcode)
+        board.Add(via)
+        new_vias.append((x, y, netcode))
+        obstacles.append(((x - VIA_D / 2, y - VIA_D / 2, x + VIA_D / 2, y + VIA_D / 2), netcode))
+        placed += 1
+
+board.Save(PCB)
+print(f"Plane fanout: {placed} pad(s) given a stub + via, {shared} sharing a neighbour's via, {skipped} already had one")
+if failed:
+    print("Plane fanout: NO legal spot for", ", ".join(failed), "- left for the router/DRC")
+'''
+
+
+def fanout_planes():
+    run_kicad_python("Plane fanout", FANOUT_SCRIPT.replace("__PCB__", repr(PCB)))
+
+
+def add_plane_outlines():
+    """Unfilled plane outlines, added before DSN export so FreeRouting
+    routes GND/+3V3 pins to the planes by via. One zone per subprocess -
+    see add_and_fill_zones for the two-zones-one-process segfault."""
+    for net_name, layer_name in PLANES:
+        run_kicad_python(f"Add {net_name} plane outline ({layer_name})", f'''
+import pcbnew
+board = pcbnew.LoadBoard({PCB!r})
+if any(z.GetNetname() == {net_name!r} and z.GetLayer() == pcbnew.{layer_name}
+       for z in board.Zones()):
+    raise SystemExit("plane outline already present - route_board.py must run on a FRESH board from build_pcb.py")
 bbox = board.GetBoardEdgesBoundingBox()
 inset = pcbnew.FromMM({ZONE_INSET_MM})
 x0, y0 = bbox.GetLeft() + inset, bbox.GetTop() + inset
 x1, y1 = bbox.GetRight() - inset, bbox.GetBottom() - inset
-
 net = board.FindNet({net_name!r})
 if net is None:
     raise SystemExit(f"net {net_name!r} not found on board")
@@ -246,11 +481,8 @@ for x, y in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]:
     outline.Append(pcbnew.VECTOR2I(int(x), int(y)))
 zone.SetOutline(outline)
 board.Add(zone)
-
-filler = pcbnew.ZONE_FILLER(board)
-filler.Fill(board.Zones())
 board.Save({PCB!r})
-print("Added + filled", {net_name!r}, "zone on", {layer_name!r}, "- saved to", {PCB!r})
+print("Added", {net_name!r}, "plane outline on", {layer_name!r})
 ''')
 
 
@@ -456,10 +688,53 @@ for w in sorted(hist, reverse=True):
 ''')
 
 
+# Inner layers that must stay SOLID planes (added 2026-10-04, review
+# finding). KiCad's DSN export declares every copper layer "signal", so
+# FreeRouting happily ran traces through the layers meant to be planes, and
+# the GND/+3V3 pours added afterwards were carved up around them - planes
+# full of slots, with return currents forced the long way round. The plane
+# layers are re-declared "power" in the DSN: FreeRouting won't route on
+# them, but vias still pass through. On the 6-layer stackup (see
+# build_pcb.py) that leaves F.Cu/In2/In3/B.Cu for signals.
+PLANE_LAYERS = ["In1.Cu", "In4.Cu"]
+
+
+def reserve_plane_layers():
+    text = open(DSN, encoding="utf-8").read()
+    for layer in PLANE_LAYERS:
+        if re.search(rf"\(layer {re.escape(layer)}\s*\(type power\)", text):
+            continue   # KiCad already exported it as a plane layer
+        block = re.search(rf"\(layer {re.escape(layer)}\s*\(type signal\)", text)
+        if not block:
+            raise SystemExit(f"DSN layer block for {layer} not found in the expected form")
+        text = text[:block.start()] + block.group(0).replace("signal", "power") + text[block.end():]
+    open(DSN, "w", encoding="utf-8").write(text)
+    print(f"DSN: reserved {', '.join(PLANE_LAYERS)} as plane layer(s) - no signal routing", flush=True)
+
+
 if __name__ == "__main__":
+    # Order matters (settled 2026-10-05 after five variants were measured):
+    # route signals first with the planes UNdeclared (FreeRouting won't drop
+    # a via to a declared plane, and through-vias placed BEFORE routing wall
+    # off fine-pitch escapes on every layer), THEN fan out every GND/+3V3 pad
+    # that has room, THEN pour. Post-route fanout vias can't block anything,
+    # and they close the plane connections the router left as long traces
+    # or didn't finish.
     export_dsn()
+    reserve_plane_layers()
     route_until_clean()
     import_ses()
     widen_trunks()
+    fanout_planes()
+    add_plane_outlines()
     add_and_fill_zones()
-    print("\nDone. Run: python run_drc.py")
+    # Verdict = KiCad's DRC on the finished, poured board - not FreeRouting's
+    # own count, which can't see the planes and so counts every plane pin
+    # it didn't trace-route as "unrouted".
+    gate = subprocess.run([sys.executable, os.path.join(HERE, "run_drc.py")],
+                          capture_output=True, text=True)
+    print(gate.stdout.strip().splitlines()[-1] if gate.stdout.strip() else "run_drc.py gave no output")
+    if gate.returncode != 0:
+        print("\nINCOMPLETE: the routed board fails the DRC release gate - NOT manufacturable as-is.")
+        sys.exit(1)
+    print("\nDone: fully connected, DRC release gate passed.")
