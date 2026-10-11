@@ -8383,7 +8383,7 @@
 				)
 			)
 		)
-		(property "Value" "8MHz 12pF (Yangxing X322508MSB4SI)"
+		(property "Value" "8MHz 12pF (Taitien XXDCELNANF-8MHZ)"
 			(at 0 -7.35 0)
 			(layer "F.Fab")
 			(uuid "daa50c45-fcb6-449e-b430-7ca9193695b9")

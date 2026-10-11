@@ -181,3 +181,22 @@ datasheets. Real bugs found and fixed:
   against the sensor's published curve (see `build_schematic.py`'s J4/U5
   comments for the real reference points) - this is new scope, not shared
   with either sibling project's firmware.
+
+### Fixed in the 2026-10-11 BOM check against LCSC
+
+Every LCSC number in the schematic was checked against LCSC's own listing.
+27 of 29 matched; two did not:
+- **Q1 ordered the wrong MOSFET**: C3647059 is a Leiditech part that reuses
+  the name "PMV37ENEA" (100 mOhm RDSon, 3A, 715pF, -55..150C, not AEC-Q101),
+  not the Nexperia part this design was verified against. Now C553095, the
+  genuine Nexperia PMV37ENEAR (49 mOhm, 3.5A, 450pF, -55..175C, AEC-Q101).
+  **Stock warning**: LCSC and JLCPCB each show only 1 unit of C553095 as of
+  this check. Fine for one prototype; for more boards buy it from
+  DigiKey/Mouser/Farnell and hand-fit it (remove its `lcsc=` argument so
+  `export_fab.py` leaves it out of the JLC BOM/CPL), or re-qualify a stocked
+  AEC-Q101 60V SOT-23 N-FET.
+- **Y1 was mislabelled, not mis-ordered**: C367183 is a Taitien
+  XXDCELNANF-8MHZ (8MHz, 12pF load, 3225 4-pin), exactly what the circuit
+  needs, but the schematic called it a Yangxing X322508MSB4SI. Renamed. Its
+  rated range is only -40..+85C, below the 125C the rest of the family
+  targets, so check it before any engine-bay use.

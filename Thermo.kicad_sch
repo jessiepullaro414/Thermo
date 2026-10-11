@@ -13863,7 +13863,7 @@
 				)
 			)
 		)
-		(property "Value" "8MHz 12pF (Yangxing X322508MSB4SI)"
+		(property "Value" "8MHz 12pF (Taitien XXDCELNANF-8MHZ)"
 			(at 64.77 253.26 0)
 			(show_name no)
 			(do_not_autoplace no)
@@ -14895,7 +14895,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C3647059"
+		(property "LCSC" "C553095"
 			(at 85.09 49.53 0)
 			(hide yes)
 			(show_name no)

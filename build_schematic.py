@@ -830,10 +830,22 @@ place(f"{LIB}:CONN_PWR", "J6", "DTM06-2S nickel, 12V input (sealed)", 40, RAIL,
       conn={'1': ('pwr', 'VIN', 5.08), '2': ('pwr', 'GND', 7.62)})
 place(f"{LIB}:Fuse", "F1", "Mini blade holder, 2A Littelfuse 297 fuse (SAE J2077/ISO 8820-3)", 50, RAIL,
       conn={'1': ('pwr', 'VIN'), '2': ('wire',)})
+# LCSC C553095 is the genuine Nexperia PMV37ENEAR (PMV37ENEA, reel-packed):
+# 60V, 3.5A, RDSon 49mOhm@10V, Ciss 450pF, -55..175C - every figure the
+# register_symbol comment above chose this part for. Checked against LCSC's
+# own listing 2026-10-11. It REPLACES C3647059, which is a Leiditech part that
+# merely reuses the name "PMV37ENEA": 100mOhm@10V, 3A, 715pF, -55..150C, and
+# not AEC-Q101 qualified - a ~2x worse RDSon in the reverse-battery path, so
+# not the part this design was verified against.
+# STOCK WARNING (2026-10-11): LCSC and JLCPCB both show only 1 unit of C553095.
+# Fine for a single prototype; for more boards either buy it from
+# DigiKey/Mouser/Farnell and hand-fit it (delete the lcsc= argument below so
+# export_fab.py leaves it out of the JLC BOM/CPL, like U1), or re-qualify a
+# stocked AEC-Q101 60V SOT-23 N-FET against the LM74700-Q1 notes above.
 place(f"{LIB}:MOSFET_N", "Q1", "PMV37ENEA automotive (AEC-Q101)", 85, RAIL,
       conn={'2': ('wire',), '3': ('wire',),
             '1': ('label', 'GATE_DRV', 7.62)},
-      lcsc="C3647059")
+      lcsc="C553095")
 # LM74700-Q1: real pins verified against TI's datasheet. ANODE=battery-side
 # (same net as Q1's Source), CATHODE=downstream-side (same net as Q1's
 # Drain), EN tied to ANODE for always-on, VCAP needs an external charge-pump
@@ -1018,10 +1030,17 @@ place(f"{LIB}:MCU_STM32", "U1", "NXP S32K144 automotive (AEC-Q100)", 110, 250,
             # wire alignment (they aren't row-aligned with U1 at all).
 
 y_y1 = pin_pos[("U1", "11")][1] - off(f"{LIB}:XTAL", 1)[1]
-# Crystal: 8MHz, 12pF load (Yangxing X322508MSB4SI, LCSC C367183). Load
+# Crystal: 8MHz, 12pF load (Taitien XXDCELNANF-8MHZ, LCSC C367183). Load
 # caps check: CL = C4*C5/(C4+C5) + Cstray = 9pF + ~3pF = 12pF - so 18pF
 # caps are CORRECT for a 12pF crystal, not a mismatch.
-place(f"{LIB}:XTAL", "Y1", "8MHz 12pF (Yangxing X322508MSB4SI)", 65, y_y1,
+# This was previously labelled "Yangxing X322508MSB4SI", but C367183 has
+# always been the Taitien part: LCSC lists it as "CRYSTAL 8MHz 12pF SMD",
+# SMD3225-4P, +/-30ppm stability, +/-20ppm tolerance (checked 2026-10-11).
+# Electrically it is exactly what this circuit needs, so only the NAME was
+# wrong, not the part. NOTE its rated range is -40..+85C - narrower than
+# the 125C the rest of this family targets; worth a check before the board
+# goes anywhere near an engine-bay temperature.
+place(f"{LIB}:XTAL", "Y1", "8MHz 12pF (Taitien XXDCELNANF-8MHZ)", 65, y_y1,
       conn={'1': ('wire',), '3': ('wire',),
             '2': ('pwr', 'GND', 2.54), '4': ('pwr', 'GND', 7.62)},
       lcsc="C367183")
